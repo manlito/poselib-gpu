@@ -106,8 +106,16 @@ __global__ void select_kernel(const float* pts, const Item* items, const float* 
   for (int i = 0; i < 12; ++i) out[y].model[i] = m[i];
 }
 
+// The text of a CUDA error. cudaGetErrorString can return null: CUDA 13.4's static runtime does for
+// cudaErrorInsufficientDriver (a driver older than the runtime), so the name, then the code, stands in.
+std::string error_text(cudaError_t e) {
+  if (const char* s = cudaGetErrorString(e)) return s;
+  if (const char* s = cudaGetErrorName(e)) return s;
+  return "error " + std::to_string(static_cast<int>(e));
+}
+
 void check(cudaError_t e, const char* what) {
-  if (e != cudaSuccess) throw std::runtime_error(std::string("CUDA: ") + what + ": " + cudaGetErrorString(e));
+  if (e != cudaSuccess) throw std::runtime_error(std::string("CUDA: ") + what + ": " + error_text(e));
 }
 
 // A device buffer that only grows.
