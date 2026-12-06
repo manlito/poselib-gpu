@@ -1,14 +1,19 @@
-// Metal backend: the round of 2048 hypotheses per problem as two compute dispatches (entry.metal).
-// Buffers use shared storage, so points, items and results are never copied to or from the GPU.
+// Metal backend: one compute dispatch per round with fused 256-thread workgroup min-reduction
+// (entry.metal). Buffers use shared storage so points, items and block winners are never copied.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "backend/backend.h"
+#include "backend/cpu/kernels_cpu.h"
 
 extern const char kJpoMetalSource[];
 
@@ -22,20 +27,62 @@ struct Item {
   uint32_t pre_k, pre_min, pad;
 };
 struct Params {
-  uint32_t seed, round;
+  uint32_t seed, blocks_per_item;
 };
-struct Result {
+struct BlockBest {
   float score;
-  uint32_t iter;
+  uint32_t h;
   int32_t sol;
   uint32_t pad;
-  float model[12];
 };
 
 // Upper bound of point evaluations (hypotheses x points) in one command buffer: keeps a dispatch well
-// under the time after which the system cancels GPU work, and the scratch buffers small.
+// under the time after which the system cancels GPU work.
 const uint64_t kWorkPerCommandBuffer = 6ull << 30;
-const uint32_t kMaxItemsPerDispatch = 1024;
+const uint32_t kRelBlock = 64;
+const uint32_t kAbsBlock = 256;
+
+struct CachedPipelines {
+  id<MTLComputePipelineState> pipe[2];
+};
+
+CachedPipelines get_pipelines(id<MTLDevice> device) {
+  static std::mutex mu;
+  static std::unordered_map<uint64_t, CachedPipelines> cache;
+  const uint64_t key = device.registryID;
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+
+  MTLCompileOptions* opt = [MTLCompileOptions new];
+  // MTLMathModeRelaxed enables fast FP optimizations while preserving IEEE NaN and Inf semantics.
+  if (@available(macOS 15.0, iOS 18.0, *)) {
+    opt.mathMode = MTLMathModeRelaxed;
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    opt.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+  }
+  NSError* err = nil;
+  id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:kJpoMetalSource]
+                                            options:opt
+                                              error:&err];
+  if (!lib)
+    throw std::runtime_error(std::string("Metal: ") + (err ? err.localizedDescription.UTF8String : "compile failed"));
+  CachedPipelines cp;
+  const char* names[2] = {"jpo_round_rel", "jpo_round_abs"};
+  for (int i = 0; i < 2; ++i) {
+    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
+    if (!fn) throw std::runtime_error(std::string("Metal: missing function ") + names[i]);
+    cp.pipe[i] = [device newComputePipelineStateWithFunction:fn error:&err];
+    if (!cp.pipe[i])
+      throw std::runtime_error(std::string("Metal: ") +
+                               (err ? err.localizedDescription.UTF8String : "pipeline failed"));
+  }
+  cache[key] = cp;
+  return cp;
+}
 
 class MetalBackend final : public Backend {
  public:
@@ -44,28 +91,9 @@ class MetalBackend final : public Backend {
       device_ = MTLCreateSystemDefaultDevice();
       if (!device_) throw std::runtime_error("Metal: no device");
       queue_ = [device_ newCommandQueue];
-      MTLCompileOptions* opt = [MTLCompileOptions new];
-      // The kernels test for NaN and rely on comparisons being false then.
-      if (@available(macOS 15.0, iOS 18.0, *)) {
-        opt.mathMode = MTLMathModeSafe;
-      } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opt.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-      }
-      NSError* err = nil;
-      id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:kJpoMetalSource]
-                                                 options:opt
-                                                   error:&err];
-      if (!lib) throw std::runtime_error(std::string("Metal: ") + (err ? err.localizedDescription.UTF8String : "compile failed"));
-      const char* names[4] = {"jpo_round_rel", "jpo_round_abs", "jpo_select_rel", "jpo_select_abs"};
-      for (int i = 0; i < 4; ++i) {
-        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
-        if (!fn) throw std::runtime_error(std::string("Metal: missing function ") + names[i]);
-        pipe_[i] = [device_ newComputePipelineStateWithFunction:fn error:&err];
-        if (!pipe_[i]) throw std::runtime_error(std::string("Metal: ") + (err ? err.localizedDescription.UTF8String : "pipeline failed"));
-      }
+      CachedPipelines cp = get_pipelines(device_);
+      pipe_[0] = cp.pipe[0];
+      pipe_[1] = cp.pipe[1];
     }
   }
 
@@ -76,7 +104,17 @@ class MetalBackend final : public Backend {
     const size_t n = n_points * kind_stride(kind);
     ensure(pts_, std::max<size_t>(n, 1) * sizeof(float));
     float* dst = static_cast<float*>(pts_.contents);
-    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<float>(pts[i]);
+    if (n >= 262144) {
+      const size_t blk = 65536;
+      const size_t nb = (n + blk - 1) / blk;
+      dispatch_apply(nb, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
+        const size_t lo = b * blk;
+        const size_t hi = std::min(lo + blk, n);
+        for (size_t i = lo; i < hi; ++i) dst[i] = static_cast<float>(pts[i]);
+      });
+    } else {
+      for (size_t i = 0; i < n; ++i) dst[i] = static_cast<float>(pts[i]);
+    }
   }
 
   uint32_t round_size(size_t, uint32_t) const override { return round_; }
@@ -85,7 +123,6 @@ class MetalBackend final : public Backend {
     if (n_items == 0) return;
     @autoreleasepool {
       ensure(items_, n_items * sizeof(Item));
-      ensure(results_, n_items * sizeof(Result));
       Item* dst = static_cast<Item*>(items_.contents);
       uint32_t round = 1;
       for (size_t i = 0; i < n_items; ++i) {
@@ -102,48 +139,41 @@ class MetalBackend final : public Backend {
         dst[i].pad = 0;
         round = std::max(round, it.count);
       }
-      Params prm = {seed_, round};
-      const int k = kind_ == Kind::Relative ? 0 : 1;
-      id<MTLCommandBuffer> last = nil;
-      std::vector<id<MTLCommandBuffer>> all;
-      size_t begin = 0;
-      size_t scratch = 0;
-      // Chunks of items: each its own command buffer, all committed before the first wait.
+      const bool rel = kind_ == Kind::Relative;
+      const uint32_t blk = rel ? kRelBlock : kAbsBlock;
+      const uint32_t blocks_per_item = (round + blk - 1) / blk;
+      ensure(blocks_, n_items * blocks_per_item * sizeof(BlockBest));
+      Params prm = {seed_, blocks_per_item};
+      const int k = rel ? 0 : 1;
+
       std::vector<std::pair<size_t, size_t>> chunks;
-      while (begin < n_items) {
+      for (size_t begin = 0; begin < n_items;) {
         uint64_t work = 0;
         size_t end = begin;
-        while (end < n_items && end - begin < kMaxItemsPerDispatch) {
+        while (end < n_items) {
           const uint64_t w = static_cast<uint64_t>(items[end].count) * std::max<uint32_t>(items[end].n, 64);
           if (end > begin && work + w > kWorkPerCommandBuffer) break;
           work += w;
           ++end;
         }
         chunks.emplace_back(begin, end);
-        scratch = std::max(scratch, end - begin);
         begin = end;
       }
-      ensure(score_, scratch * round * sizeof(float));
-      ensure(sol_, scratch * round * sizeof(int32_t));
+
+      id<MTLCommandBuffer> last = nil;
+      std::vector<id<MTLCommandBuffer>> all;
+      all.reserve(chunks.size());
       for (const auto& ch : chunks) {
         const size_t count = ch.second - ch.first;
         id<MTLCommandBuffer> cb = [queue_ commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setBuffer:pts_ offset:0 atIndex:0];
         [enc setBuffer:items_ offset:ch.first * sizeof(Item) atIndex:1];
-        [enc setBuffer:score_ offset:0 atIndex:2];
-        [enc setBuffer:sol_ offset:0 atIndex:3];
-        [enc setBytes:&prm length:sizeof(prm) atIndex:4];
-        [enc setBuffer:results_ offset:ch.first * sizeof(Result) atIndex:5];
-        id<MTLComputePipelineState> p = pipe_[k];
-        [enc setComputePipelineState:p];
-        const NSUInteger w = p.threadExecutionWidth;
-        const NSUInteger h = std::max<NSUInteger>(1, p.maxTotalThreadsPerThreadgroup / w);
-        [enc dispatchThreads:MTLSizeMake(round, count, 1) threadsPerThreadgroup:MTLSizeMake(w, std::min<NSUInteger>(h, count), 1)];
-        id<MTLComputePipelineState> s = pipe_[2 + k];
-        [enc setComputePipelineState:s];
-        [enc dispatchThreads:MTLSizeMake(count, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(s.threadExecutionWidth, count), 1, 1)];
+        [enc setBuffer:blocks_ offset:ch.first * blocks_per_item * sizeof(BlockBest) atIndex:2];
+        [enc setBytes:&prm length:sizeof(prm) atIndex:3];
+        [enc setComputePipelineState:pipe_[k]];
+        [enc dispatchThreadgroups:MTLSizeMake(blocks_per_item, count, 1)
+            threadsPerThreadgroup:MTLSizeMake(blk, 1, 1)];
         [enc endEncoding];
         [cb commit];
         all.push_back(cb);
@@ -152,14 +182,47 @@ class MetalBackend final : public Backend {
       [last waitUntilCompleted];
       for (id<MTLCommandBuffer> cb : all) {
         if (cb.status != MTLCommandBufferStatusCompleted || cb.error)
-          throw std::runtime_error(std::string("Metal: ") + (cb.error ? cb.error.localizedDescription.UTF8String : "command buffer failed"));
+          throw std::runtime_error(std::string("Metal: ") +
+                                   (cb.error ? cb.error.localizedDescription.UTF8String : "command buffer failed"));
       }
-      const Result* res = static_cast<const Result*>(results_.contents);
-      for (size_t i = 0; i < n_items; ++i) {
-        out[i].sol = res[i].sol;
-        out[i].iter = res[i].iter;
-        out[i].score = res[i].sol >= 0 ? static_cast<double>(res[i].score) : kNoScore;
-        for (int m = 0; m < 12; ++m) out[i].model[m] = res[i].model[m];
+
+      const float* pts = static_cast<const float*>(pts_.contents);
+      const BlockBest* blks = static_cast<const BlockBest*>(blocks_.contents);
+      const uint32_t seed = seed_;
+      auto finalize_item = [&](size_t i) {
+        const RoundItem& it = items[i];
+        const BlockBest* row = blks + i * blocks_per_item;
+        float best = 3.0e38f;
+        uint32_t best_h = 0;
+        int32_t best_sol = -1;
+        for (uint32_t b = 0; b < blocks_per_item; ++b) {
+          const int32_t s = row[b].sol;
+          const float sc = row[b].score;
+          if (s >= 0 && (best_sol < 0 || sc < best || (sc == best && row[b].h < best_h))) {
+            best = sc;
+            best_h = row[b].h;
+            best_sol = s;
+          }
+        }
+        out[i].score = kNoScore;
+        out[i].iter = it.iter0 + best_h;
+        out[i].sol = -1;
+        if (best_sol < 0) return;
+        float m[12];
+        int ok = rel ? kf::jpo_rel_model(pts, it.first * 4u, it.n, seed, it.problem, it.iter0 + best_h, best_sol, m)
+                     : kf::jpo_abs_model(pts, it.first * 5u, it.n, seed, it.problem, it.iter0 + best_h, best_sol, m);
+        if (ok) {
+          out[i].score = static_cast<double>(best);
+          out[i].sol = best_sol;
+          for (int j = 0; j < 12; ++j) out[i].model[j] = static_cast<double>(m[j]);
+        }
+      };
+      if (n_items >= 64) {
+        dispatch_apply(n_items, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+          finalize_item(i);
+        });
+      } else {
+        for (size_t i = 0; i < n_items; ++i) finalize_item(i);
       }
     }
   }
@@ -177,8 +240,8 @@ class MetalBackend final : public Backend {
   Kind kind_ = Kind::Relative;
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
-  id<MTLComputePipelineState> pipe_[4];
-  id<MTLBuffer> pts_ = nil, items_ = nil, score_ = nil, sol_ = nil, results_ = nil;
+  id<MTLComputePipelineState> pipe_[2];
+  id<MTLBuffer> pts_ = nil, items_ = nil, blocks_ = nil;
 };
 
 }  // namespace

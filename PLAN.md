@@ -480,6 +480,22 @@ to `max_iterations` (10,000) and made up nearly all the time of a round.
   Both lose inliers there (inlier IoU 0.79 on the fisheye set against 0.95 elsewhere); scoring on bearings
   is still an open question.
 - **`DEGENERATE`** is reported when the median triangulation angle of the inliers is under ten thresholds.
+- **Cross-backend kernel and host optimizations** (RESULTS.md, "Kernel and backend optimization pass"):
+  - Shared kernels (`kernels.inc`, `kernels.wgsl`): division-free outlier rejection, warp/group-uniform scoring
+    `start` (`iter & ~31`), safeguarded Newton-bisection (`rtsafe`) replacing Ridders' method, compact Sturm
+    stack (12 entries), sparse scalarized Gauss-Newton polish, forward elimination + back-substitution on columns
+    10..19, simultaneous `±t` cheirality with early exit, and direct `E` passing.
+  - CPU & host (`cpu_backend.cpp`, `pool.h`, `geometry.cpp`, `estimator.cpp`): SoA point layout with 16-point
+    branchless SIMD scoring, adaptive chunking with winning-only model re-solve, lock-minimized templated
+    `parallel_for`, analytic Jacobians for all six camera models in `camera_unproject` and `refine_abspose_px`,
+    single-pass `score_and_near_*`, adaptive `pre_k` (up to 512/1024) for low-inlier PnP early rejection, and
+    `-msimd128` for Emscripten WASM.
+  - GPU backends (`cuda_backend.cu`, `metal_backend.mm`, `entry.metal`, `webgpu_backend.cpp`, `kernels.wgsl`):
+    split CUDA `round_rel_kernel` (64 threads) and `round_abs_kernel` (256 threads, 77 regs / 256 B stack vs
+    248 regs / 2928 B), Metal `MTLMathModeRelaxed` with cached pipelines and `(64,1)`/`(256,1)` threadgroups,
+    fused workgroup min-reduction eliminating `select_*` dispatches and 16 MB scratch buffers on all three GPU
+    backends, CUDA pinned host staging on a dedicated stream, and WebGPU `const` lookup tables, cached bind
+    groups, and removal of per-round error scopes.
 
 ### Not done, or not verified
 

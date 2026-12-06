@@ -43,33 +43,33 @@ Milliseconds end to end, host buffers in, poses and inlier masks out, best of th
 
 | problem | per call | matches | inliers | PoseLib | CPU | Metal |
 |---|---|---|---|---|---|---|
-| pair | 1 | 2000 | 70 % | 3.59 | 0.85 | 4.01 |
-| pair | 1 | 2000 | 30 % | 40.73 | 2.23 | 7.29 |
-| pair | 300 | 200 | 70 % | 17.88 | 13.80 | 55.13 |
-| pair | 300 | 2000 | 30 % | 967.55 | 511.63 | 239.87 |
-| pair | 300 | 2000 | none | 902.45 | 489.64 | 214.94 |
-| resection | 1 | 2000 | 70 % | 2.86 | 0.59 | 1.59 |
-| resection | 300 | 2000 | 70 % | 52.22 | 14.93 | 62.55 |
-| resection | 300 | 2000 | 10 % | 1056.00 | 364.48 | 89.06 |
-| resection | 300 | 2000 | none | 1068.98 | 1282.02 | 224.21 |
+| pair | 1 | 2000 | 70 % | 3.59 | 0.40 | 2.61 |
+| pair | 1 | 2000 | 30 % | 40.73 | 1.99 | 5.03 |
+| pair | 300 | 200 | 70 % | 17.88 | 11.67 | 46.95 |
+| pair | 300 | 2000 | 30 % | 967.55 | 479.51 | 213.28 |
+| pair | 300 | 2000 | none | 902.45 | 469.10 | 199.71 |
+| resection | 1 | 2000 | 70 % | 2.86 | 0.37 | 1.33 |
+| resection | 300 | 2000 | 70 % | 52.22 | 10.95 | 51.22 |
+| resection | 300 | 2000 | 10 % | 1056.00 | 179.05 | 71.22 |
+| resection | 300 | 2000 | none | 1068.98 | 618.72 | 170.92 |
 
 ### Intel i7-9750H (6 cores), RTX 2070 Max-Q, CUDA
 
 | problem | per call | matches | inliers | PoseLib | CPU | CUDA |
 |---|---|---|---|---|---|---|
-| pair | 1 | 2000 | 70 % | 10.86 | 2.67 | 6.28 |
-| pair | 1 | 2000 | 30 % | 113.36 | 10.22 | 7.44 |
-| pair | 300 | 200 | 70 % | 101.56 | 92.99 | 108.55 |
-| pair | 300 | 2000 | 30 % | 6160.95 | 3571.11 | 472.71 |
-| pair | 300 | 2000 | none | 5528.74 | 3425.09 | 413.97 |
-| resection | 1 | 2000 | 70 % | 6.40 | 1.68 | 2.57 |
-| resection | 300 | 2000 | 70 % | 284.55 | 91.30 | 209.35 |
-| resection | 300 | 2000 | 10 % | 7071.86 | 2271.64 | 277.85 |
-| resection | 300 | 2000 | none | 6987.80 | 7993.89 | 709.80 |
+| pair | 1 | 2000 | 70 % | 10.86 | 1.34 | 7.70 |
+| pair | 1 | 2000 | 30 % | 113.36 | 8.56 | 8.96 |
+| pair | 300 | 200 | 70 % | 101.56 | 62.58 | 59.95 |
+| pair | 300 | 2000 | 30 % | 6160.95 | 2826.88 | 310.35 |
+| pair | 300 | 2000 | none | 5528.74 | 2742.27 | 265.77 |
+| resection | 1 | 2000 | 70 % | 6.40 | 1.37 | 2.10 |
+| resection | 300 | 2000 | 70 % | 284.55 | 80.59 | 86.94 |
+| resection | 300 | 2000 | 10 % | 7071.86 | 1785.85 | 98.03 |
+| resection | 300 | 2000 | none | 6987.80 | 6702.52 | 221.72 |
 
 The pattern is the same on both machines. Easy problems are fastest on the CPU, which stops them after a few
 hundred hypotheses, where a GPU round always computes 2048. Hard problems, and pairs that do not overlap, run
-to thousands of hypotheses: there the GPU is 2 to 6 times faster than the CPU on the M5 Pro and 7 to 11 times
+to thousands of hypotheses: there the GPU is 2 to 3.6 times faster than the CPU on the M5 Pro and 9 to 30 times
 on the laptop. `auto` keeps the first kind on the CPU and moves the second to the GPU (see
 [How it works](concepts.md#the-auto-backend)).
 

@@ -32,6 +32,7 @@ typedef uint32_t jpo_u32;
 #undef JPO_REL_STRIDE
 #undef JPO_ABS_STRIDE
 #undef JPO_BIG
+#undef JPO_RSQRT
 #undef JPO_POLISH_STEPS
 }  // namespace kd
 
@@ -47,7 +48,13 @@ typedef uint32_t jpo_u32;
 #undef JPO_C
 #undef JPO_TOL
 #undef JPO_STURM_DEPTH
+#undef JPO_MAX_E
+#undef JPO_MAX_P
+#undef JPO_REL_STRIDE
+#undef JPO_ABS_STRIDE
 #undef JPO_BIG
+#undef JPO_RSQRT
+#undef JPO_POLISH_STEPS
 }  // namespace kf
 
 }  // namespace jpo

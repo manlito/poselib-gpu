@@ -26,6 +26,9 @@
 #define JPO_REL_STRIDE 4  // x1 y1 x2 y2 (normalized image coordinates)
 #define JPO_ABS_STRIDE 5  // x y (normalized image coordinates), X Y Z
 #define JPO_BIG JPO_C(3.0e38)
+#ifndef JPO_RSQRT
+#define JPO_RSQRT(x) (JPO_C(1.0) / JPO_SQRT(x))
+#endif
 #ifndef JPO_POLISH_STEPS
 #define JPO_POLISH_STEPS 2  // Gauss-Newton steps on each five-point solution
 #endif
@@ -76,55 +79,59 @@ JPO_FN real jpo_polyval(JPO_P const real* f, int off, int deg, real x) {
 }
 
 JPO_FN int jpo_signchanges(JPO_P const real* svec, real x) {
-  real f[11];
-  f[10] = svec[29];
-  f[9] = svec[27] + x * svec[28];
-  for (int i = 8; i >= 0; --i) f[i] = (svec[3 * i] + x * svec[3 * i + 1]) * f[i + 1] + svec[3 * i + 2] * f[i + 2];
-  int count = 0;
-  int neg1 = f[0] < JPO_C(0.0) ? 1 : 0;
-  for (int i = 0; i < 10; ++i) {
-    int neg2 = f[i + 1] < JPO_C(0.0) ? 1 : 0;
-    if (neg1 != neg2) count += 1;
-    neg1 = neg2;
+  real f2 = svec[29];
+  real f1 = svec[27] + x * svec[28];
+  int neg_prev = f1 < JPO_C(0.0) ? 1 : 0;
+  int count = ((f2 < JPO_C(0.0) ? 1 : 0) != neg_prev) ? 1 : 0;
+  for (int i = 8; i >= 0; --i) {
+    real f0 = (svec[3 * i] + x * svec[3 * i + 1]) * f1 + svec[3 * i + 2] * f2;
+    int neg = f0 < JPO_C(0.0) ? 1 : 0;
+    if (neg != neg_prev) count += 1;
+    neg_prev = neg;
+    f2 = f1;
+    f1 = f0;
   }
   return count;
 }
 
-// Ridders' method until close to the root, then Newton. Returns 1 and the root, or 0.
+// Safeguarded Newton-bisection (rtsafe) on monic degree-10 fvec[0..9]: one Horner pass for f and f',
+// guaranteeing >= 2x bracket reduction every two steps even far from the root (where x^10 Newton is 0.9x).
 JPO_FN int jpo_ridders_newton(JPO_P const real* fvec, real a, real b, JPO_P real* root) {
   real fa = jpo_polyval(fvec, 0, 10, a);
   real fb = jpo_polyval(fvec, 0, 10, b);
   if ((fa < JPO_C(0.0)) == (fb < JPO_C(0.0))) return 0;
-  for (int iter = 0; iter < 30; ++iter) {
-    if (JPO_ABS(a - b) < JPO_C(1.0e-3)) break;
-    real c = (a + b) * JPO_C(0.5);
-    real fc = jpo_polyval(fvec, 0, 10, c);
-    real s = JPO_SQRT(fc * fc - fa * fb);
-    if (!(s > JPO_C(0.0))) break;
-    real d = (fa < fb) ? c + (a - c) * fc / s : c + (c - a) * fc / s;
-    real fd = jpo_polyval(fvec, 0, 10, d);
-    if (fd >= JPO_C(0.0) ? (fc < JPO_C(0.0)) : (fc > JPO_C(0.0))) {
-      a = c;
-      fa = fc;
-      b = d;
-      fb = fd;
-    } else if (fd >= JPO_C(0.0) ? (fa < JPO_C(0.0)) : (fa > JPO_C(0.0))) {
-      b = d;
-      fb = fd;
-    } else {
-      a = d;
-      fa = fd;
-    }
-  }
   real x = (a + b) * JPO_C(0.5);
-  for (int iter = 0; iter < 10; ++iter) {
-    real fx = jpo_polyval(fvec, 0, 10, x);
-    if (JPO_ABS(fx) < JPO_TOL) break;
-    real fpx = JPO_C(10.0) * jpo_polyval(fvec, 11, 9, x);
-    real dx = fx / fpx;
-    if (!(JPO_ABS(dx) < JPO_BIG)) break;  // flat: keep the bracketed estimate
-    x = x - dx;
-    if (JPO_ABS(dx) < JPO_TOL) break;
+  real dx_old = b - a;
+  real dx = dx_old;
+  for (int iter = 0; iter < 64; ++iter) {
+    real fx = x + fvec[9];
+    real fpx = JPO_C(1.0);
+    for (int i = 8; i >= 0; --i) {
+      fpx = x * fpx + fx;
+      fx = x * fx + fvec[i];
+    }
+    real xtol = JPO_TOL * (JPO_C(1.0) + JPO_ABS(x));
+    if (fx == JPO_C(0.0) || (b - a) < xtol) break;
+    if ((fx < JPO_C(0.0)) == (fa < JPO_C(0.0))) {
+      a = x;
+      fa = fx;
+    } else {
+      b = x;
+      fb = fx;
+    }
+    // Accept Newton only if strictly inside (a, b) and converging faster than bisection.
+    real step = (JPO_ABS(fpx) > JPO_C(0.0)) ? (fx / fpx) : JPO_BIG;
+    real nx = x - step;
+    if (nx > a && nx < b && JPO_ABS(JPO_C(2.0) * fx) < JPO_ABS(dx_old * fpx) && JPO_ABS(step) < JPO_BIG) {
+      dx_old = dx;
+      dx = JPO_ABS(step);
+      x = nx;
+      if (dx < xtol) break;
+    } else {
+      dx_old = dx;
+      dx = (b - a) * JPO_C(0.5);
+      x = a + dx;
+    }
   }
   root[0] = x;
   return 1;
@@ -133,18 +140,18 @@ JPO_FN int jpo_ridders_newton(JPO_P const real* fvec, real a, real b, JPO_P real
 // coeffs[0..10], constant term first. Up to 10 roots.
 JPO_FN int jpo_sturm10(JPO_P const real* coeffs, JPO_P real* roots) {
   if (coeffs[10] == JPO_C(0.0)) return 0;
-  real fvec[21];
+  real fvec[11];
   real svec[30];
   real c_inv = JPO_C(1.0) / coeffs[10];
   for (int i = 0; i < 10; ++i) fvec[i] = coeffs[i] * c_inv;
   fvec[10] = JPO_C(1.0);
-  for (int i = 0; i < 9; ++i) fvec[11 + i] = fvec[i + 1] * ((real)(i + 1) / JPO_C(10.0));
-  fvec[20] = JPO_C(1.0);
 
   // The Sturm sequence, as the quotients needed to evaluate it.
   {
     real f[30];
-    for (int i = 0; i < 21; ++i) f[i] = fvec[i];
+    for (int i = 0; i < 11; ++i) f[i] = fvec[i];
+    for (int i = 0; i < 9; ++i) f[11 + i] = fvec[i + 1] * ((real)(i + 1) / JPO_C(10.0));
+    f[20] = JPO_C(1.0);
     for (int i = 21; i < 30; ++i) f[i] = JPO_C(0.0);
     int o1 = 0, o2 = 11, o3 = 21;
     for (int i = 0; i < 9; ++i) {
@@ -181,28 +188,27 @@ JPO_FN int jpo_sturm10(JPO_P const real* coeffs, JPO_P real* roots) {
   int sb0 = jpo_signchanges(svec, r0);
   if (sa0 - sb0 <= 0) return 0;
 
-  // Isolate the roots by bisection; an explicit stack instead of PoseLib's recursion.
-  real sta[JPO_STURM_DEPTH + 4];
-  real stb[JPO_STURM_DEPTH + 4];
-  int stsa[JPO_STURM_DEPTH + 4];
-  int stsb[JPO_STURM_DEPTH + 4];
-  int stdp[JPO_STURM_DEPTH + 4];
-  int sp = 0;
+  // Isolate roots by bisection. Empty sub-intervals are never pushed, so every entry holds >= 1 root
+  // and stack depth never exceeds 10 (12 for safety).
+  real sta[12];
+  real stb[12];
+  unsigned char stsa[12];
+  unsigned char stsb[12];
+  unsigned char stdp[12];
   sta[0] = -r0;
   stb[0] = r0;
-  stsa[0] = sa0;
-  stsb[0] = sb0;
+  stsa[0] = (unsigned char)sa0;
+  stsb[0] = (unsigned char)sb0;
   stdp[0] = 0;
-  sp = 1;
+  int sp = 1;
   int n_roots = 0;
-  // Each level is visited at most twice per root.
   for (int guard = 0; guard < 20 * (JPO_STURM_DEPTH + 2) && sp > 0 && n_roots < 10; ++guard) {
     sp -= 1;
     real a = sta[sp];
     real b = stb[sp];
-    int sa = stsa[sp];
-    int sb = stsb[sp];
-    int depth = stdp[sp];
+    int sa = (int)stsa[sp];
+    int sb = (int)stsb[sp];
+    int depth = (int)stdp[sp];
     if (depth > JPO_STURM_DEPTH) continue;
     if (b - a < JPO_TOL) {
       roots[n_roots] = b;
@@ -213,18 +219,22 @@ JPO_FN int jpo_sturm10(JPO_P const real* coeffs, JPO_P real* roots) {
     if (n_rts > 1) {
       real c = (a + b) * JPO_C(0.5);
       int sc = jpo_signchanges(svec, c);
-      sta[sp] = c;
-      stb[sp] = b;
-      stsa[sp] = sc;
-      stsb[sp] = sb;
-      stdp[sp] = depth + 1;
-      sp += 1;
-      sta[sp] = a;
-      stb[sp] = c;
-      stsa[sp] = sa;
-      stsb[sp] = sc;
-      stdp[sp] = depth + 1;
-      sp += 1;
+      if (sc > sb && sp < 12) {
+        sta[sp] = c;
+        stb[sp] = b;
+        stsa[sp] = (unsigned char)sc;
+        stsb[sp] = (unsigned char)sb;
+        stdp[sp] = (unsigned char)(depth + 1);
+        sp += 1;
+      }
+      if (sa > sc && sp < 12) {
+        sta[sp] = a;
+        stb[sp] = c;
+        stsa[sp] = (unsigned char)sa;
+        stsb[sp] = (unsigned char)sc;
+        stdp[sp] = (unsigned char)(depth + 1);
+        sp += 1;
+      }
     } else if (n_rts == 1) {
       real r;
       if (jpo_ridders_newton(fvec, a, b, &r) != 0) {
@@ -250,22 +260,20 @@ JPO_FN int jpo_relpose_5pt(JPO_P const real* b1, JPO_P const real* b2, JPO_P rea
     }
     for (int j = 0; j < k; ++j) {
       real d = JPO_C(0.0);
-      for (int i = 0; i < 9; ++i) d += V[9 * j + i] * col[i];
+      for (int i = j; i < 9; ++i) d += V[9 * j + i] * col[i];
       d = d * JPO_C(2.0);
-      for (int i = 0; i < 9; ++i) col[i] -= d * V[9 * j + i];
+      for (int i = j; i < 9; ++i) col[i] -= d * V[9 * j + i];
     }
     real nrm = JPO_C(0.0);
     for (int i = k; i < 9; ++i) nrm += col[i] * col[i];
     nrm = JPO_SQRT(nrm);
     if (!(nrm > JPO_C(0.0))) return 0;
-    for (int i = 0; i < k; ++i) V[9 * k + i] = JPO_C(0.0);
     V[9 * k + k] = col[k] + (col[k] < JPO_C(0.0) ? -nrm : nrm);
     for (int i = k + 1; i < 9; ++i) V[9 * k + i] = col[i];
     real vn = JPO_C(0.0);
     for (int i = k; i < 9; ++i) vn += V[9 * k + i] * V[9 * k + i];
-    vn = JPO_SQRT(vn);
     if (!(vn > JPO_C(0.0))) return 0;
-    vn = JPO_C(1.0) / vn;
+    vn = JPO_RSQRT(vn);
     for (int i = k; i < 9; ++i) V[9 * k + i] *= vn;
   }
   // N[v][e]: the four null vectors; E(x, y, z) = x N0 + y N1 + z N2 + N3.
@@ -276,9 +284,9 @@ JPO_FN int jpo_relpose_5pt(JPO_P const real* b1, JPO_P const real* b2, JPO_P rea
     q[5 + v] = JPO_C(1.0);
     for (int k = 4; k >= 0; --k) {
       real d = JPO_C(0.0);
-      for (int i = 0; i < 9; ++i) d += V[9 * k + i] * q[i];
+      for (int i = k; i < 9; ++i) d += V[9 * k + i] * q[i];
       d = d * JPO_C(2.0);
-      for (int i = 0; i < 9; ++i) q[i] -= d * V[9 * k + i];
+      for (int i = k; i < 9; ++i) q[i] -= d * V[9 * k + i];
     }
     for (int i = 0; i < 9; ++i) N[9 * v + i] = q[i];
   }
@@ -297,11 +305,20 @@ JPO_FN int jpo_relpose_5pt(JPO_P const real* b1, JPO_P const real* b2, JPO_P rea
   for (int i = 0; i < 90; ++i) L[i] = JPO_C(0.0);
   for (int i = 0; i < 3; ++i) {
     for (int j = i; j < 3; ++j) {
+      int lo = 10 * (3 * i + j);
       for (int k = 0; k < 3; ++k) {
-        for (int a = 0; a < 4; ++a) {
-          real ea = N[9 * a + 3 * i + k];
-          for (int b = 0; b < 4; ++b) L[10 * (3 * i + j) + M2[4 * a + b]] += ea * N[9 * b + 3 * j + k];
-        }
+        real n0 = N[3 * i + k], n1 = N[9 + 3 * i + k], n2 = N[18 + 3 * i + k], n3 = N[27 + 3 * i + k];
+        real m0 = N[3 * j + k], m1 = N[9 + 3 * j + k], m2 = N[18 + 3 * j + k], m3 = N[27 + 3 * j + k];
+        L[lo + 0] += n0 * m0;
+        L[lo + 1] += n0 * m1 + n1 * m0;
+        L[lo + 2] += n0 * m2 + n2 * m0;
+        L[lo + 3] += n0 * m3 + n3 * m0;
+        L[lo + 4] += n1 * m1;
+        L[lo + 5] += n1 * m2 + n2 * m1;
+        L[lo + 6] += n1 * m3 + n3 * m1;
+        L[lo + 7] += n2 * m2;
+        L[lo + 8] += n2 * m3 + n3 * m2;
+        L[lo + 9] += n3 * m3;
       }
     }
   }
@@ -341,7 +358,7 @@ JPO_FN int jpo_relpose_5pt(JPO_P const real* b1, JPO_P const real* b2, JPO_P rea
     }
   }
 
-  // Gauss-Jordan on the first ten columns, partial pivoting.
+  // Forward Gaussian elimination on columns 0..9, then back-substitution on columns 10..19 only.
   for (int col = 0; col < 10; ++col) {
     int piv = col;
     real best = JPO_ABS(C[20 * col + col]);
@@ -361,13 +378,19 @@ JPO_FN int jpo_relpose_5pt(JPO_P const real* b1, JPO_P const real* b2, JPO_P rea
       }
     }
     real inv = JPO_C(1.0) / C[20 * col + col];
-    for (int c = col; c < 20; ++c) C[20 * col + c] *= inv;
-    for (int r = 0; r < 10; ++r) {
-      if (r != col) {
-        real f = C[20 * r + col];
-        if (f != JPO_C(0.0)) {
-          for (int c = col; c < 20; ++c) C[20 * r + c] -= f * C[20 * col + c];
-        }
+    for (int c = col + 1; c < 20; ++c) C[20 * col + c] *= inv;
+    for (int r = col + 1; r < 10; ++r) {
+      real f = C[20 * r + col];
+      if (f != JPO_C(0.0)) {
+        for (int c = col + 1; c < 20; ++c) C[20 * r + c] -= f * C[20 * col + c];
+      }
+    }
+  }
+  for (int col = 9; col > 0; --col) {
+    for (int r = 0; r < col; ++r) {
+      real f = C[20 * r + col];
+      if (f != JPO_C(0.0)) {
+        for (int c = 10; c < 20; ++c) C[20 * r + c] -= f * C[20 * col + c];
       }
     }
   }
@@ -393,6 +416,10 @@ JPO_FN int jpo_relpose_5pt(JPO_P const real* b1, JPO_P const real* b2, JPO_P rea
     R[5 * i + 4] = -C[rb + 6];
   }
   // The determinant of [p q r], degree 10 in z.
+  // Keep a separate copy Pc for the determinant loop to avoid an Apple Metal compiler bug (macOS 26 /
+  // M5 Pro) where P[4*i+d] reads 0 after jpo_sturm10 when P is read in both loop nests.
+  real Pc[12];
+  for (int i = 0; i < 12; ++i) Pc[i] = P[i];
   real c[11];
   for (int i = 0; i < 11; ++i) c[i] = JPO_C(0.0);
   for (int t = 0; t < 3; ++t) {
@@ -404,7 +431,7 @@ JPO_FN int jpo_relpose_5pt(JPO_P const real* b1, JPO_P const real* b2, JPO_P rea
       for (int b = 0; b < 5; ++b) mnr[a + b] += Q[4 * j + a] * R[5 * k + b] - Q[4 * k + a] * R[5 * j + b];
     }
     for (int a = 0; a < 4; ++a) {
-      for (int d = 0; d < 8; ++d) c[a + d] += P[4 * t + a] * mnr[d];
+      for (int d = 0; d < 8; ++d) c[a + d] += Pc[4 * t + a] * mnr[d];
     }
   }
 
@@ -438,78 +465,29 @@ JPO_FN int jpo_relpose_5pt(JPO_P const real* b1, JPO_P const real* b2, JPO_P rea
     if (!(JPO_ABS(det) > JPO_C(0.0))) continue;
     real x = (-bb[i0] * by[i1] + bb[i1] * by[i0]) / det;
     real y = (-bx[i0] * bb[i1] + bx[i1] * bb[i0]) / det;
-    // Polish (x, y, z) on the ten eliminated constraints (row r: monomial r plus ten coefficients of
-    // the monomials 10..19): Gauss-Newton steps. The determinant and its roots lose digits, most of all
-    // in float; this gets them back.
+    // Sparse scalarized Gauss-Newton polish on the ten eliminated constraints (no local arrays or
+    // multiply-by-zero terms).
     for (int it = 0; it < JPO_POLISH_STEPS; ++it) {
-      real mon[20], gx[20], gy[20], gz[20];
-      for (int i = 0; i < 20; ++i) {
-        gx[i] = JPO_C(0.0);
-        gy[i] = JPO_C(0.0);
-        gz[i] = JPO_C(0.0);
-      }
       real xx = x * x, yy = y * y, zz = z * z;
-      mon[0] = xx * x;
-      gx[0] = JPO_C(3.0) * xx;
-      mon[1] = yy * y;
-      gy[1] = JPO_C(3.0) * yy;
-      mon[2] = xx * y;
-      gx[2] = JPO_C(2.0) * x * y;
-      gy[2] = xx;
-      mon[3] = x * yy;
-      gx[3] = yy;
-      gy[3] = JPO_C(2.0) * x * y;
-      mon[4] = xx * z;
-      gx[4] = JPO_C(2.0) * x * z;
-      gz[4] = xx;
-      mon[5] = xx;
-      gx[5] = JPO_C(2.0) * x;
-      mon[6] = yy * z;
-      gy[6] = JPO_C(2.0) * y * z;
-      gz[6] = yy;
-      mon[7] = yy;
-      gy[7] = JPO_C(2.0) * y;
-      mon[8] = x * y * z;
-      gx[8] = y * z;
-      gy[8] = x * z;
-      gz[8] = x * y;
-      mon[9] = x * y;
-      gx[9] = y;
-      gy[9] = x;
-      mon[10] = x * zz;
-      gx[10] = zz;
-      gz[10] = JPO_C(2.0) * x * z;
-      mon[11] = x * z;
-      gx[11] = z;
-      gz[11] = x;
-      mon[12] = x;
-      gx[12] = JPO_C(1.0);
-      mon[13] = y * zz;
-      gy[13] = zz;
-      gz[13] = JPO_C(2.0) * y * z;
-      mon[14] = y * z;
-      gy[14] = z;
-      gz[14] = y;
-      mon[15] = y;
-      gy[15] = JPO_C(1.0);
-      mon[16] = zz * z;
-      gz[16] = JPO_C(3.0) * zz;
-      mon[17] = zz;
-      gz[17] = JPO_C(2.0) * z;
-      mon[18] = z;
-      gz[18] = JPO_C(1.0);
-      mon[19] = JPO_C(1.0);
+      real xy = x * y, xz = x * z, yz = y * z;
+      real lhs_m[10] = {xx * x, yy * y, xx * y, x * yy, xx * z, xx, yy * z, yy, xy * z, xy};
+      real lhs_gx[10] = {JPO_C(3.0) * xx, JPO_C(0.0), JPO_C(2.0) * xy, yy, JPO_C(2.0) * xz, JPO_C(2.0) * x, JPO_C(0.0),
+                         JPO_C(0.0), yz, y};
+      real lhs_gy[10] = {JPO_C(0.0), JPO_C(3.0) * yy, xx, JPO_C(2.0) * xy, JPO_C(0.0), JPO_C(0.0), JPO_C(2.0) * yz,
+                         JPO_C(2.0) * y, xz, x};
+      real lhs_gz[10] = {JPO_C(0.0), JPO_C(0.0), JPO_C(0.0), JPO_C(0.0), xx, JPO_C(0.0), yy, JPO_C(0.0), xy, JPO_C(0.0)};
+      real m10 = x * zz, m13 = y * zz, m16 = zz * z;
+      real g10z = JPO_C(2.0) * xz, g13z = JPO_C(2.0) * yz, g16z = JPO_C(3.0) * zz, g17z = JPO_C(2.0) * z;
       real a00 = JPO_C(0.0), a01 = JPO_C(0.0), a02 = JPO_C(0.0), a11 = JPO_C(0.0), a12 = JPO_C(0.0), a22 = JPO_C(0.0);
       real g0 = JPO_C(0.0), g1 = JPO_C(0.0), g2 = JPO_C(0.0);
       for (int r = 0; r < 10; ++r) {
-        real f = mon[r], fx = gx[r], fy = gy[r], fz = gz[r];
-        for (int m = 10; m < 20; ++m) {
-          real cm = C[20 * r + m];
-          f += cm * mon[m];
-          fx += cm * gx[m];
-          fy += cm * gy[m];
-          fz += cm * gz[m];
-        }
+        int ro = 20 * r + 10;
+        real c0 = C[ro], c1 = C[ro + 1], c2 = C[ro + 2], c3 = C[ro + 3], c4 = C[ro + 4];
+        real c5 = C[ro + 5], c6 = C[ro + 6], c7 = C[ro + 7], c8 = C[ro + 8], c9 = C[ro + 9];
+        real f = lhs_m[r] + c0 * m10 + c1 * xz + c2 * x + c3 * m13 + c4 * yz + c5 * y + c6 * m16 + c7 * zz + c8 * z + c9;
+        real fx = lhs_gx[r] + c0 * zz + c1 * z + c2;
+        real fy = lhs_gy[r] + c3 * zz + c4 * z + c5;
+        real fz = lhs_gz[r] + c0 * g10z + c1 * x + c3 * g13z + c4 * y + c6 * g16z + c7 * g17z + c8;
         a00 += fx * fx;
         a01 += fx * fy;
         a02 += fx * fz;
@@ -538,9 +516,9 @@ JPO_FN int jpo_relpose_5pt(JPO_P const real* b1, JPO_P const real* b2, JPO_P rea
       y -= dy;
       z -= dz;
     }
-    real nrm = JPO_SQRT(x * x + y * y + z * z + JPO_C(1.0));
-    if (!(nrm < JPO_BIG)) continue;
-    real inv = JPO_C(1.0) / nrm;
+    real nrm2 = x * x + y * y + z * z + JPO_C(1.0);
+    if (!(nrm2 < JPO_BIG)) continue;
+    real inv = JPO_RSQRT(nrm2);
     for (int i = 0; i < 9; ++i) E[9 * n_sols + i] = (N[i] * x + N[9 + i] * y + N[18 + i] * z + N[27 + i]) * inv;
     n_sols += 1;
   }
@@ -929,22 +907,14 @@ JPO_FN int jpo_cheirality(JPO_P const real* P, real b10, real b11, real b12, rea
   return (l1 > md && l2 > md) ? 1 : 0;
 }
 
-// Sampson error of the pairs pts[off + 4 i ..] against the relative pose P (12); a pair within the
-// threshold that fails the cheirality test counts as an outlier (as PoseLib).
-JPO_FN real jpo_score_rel(JPO_P const real* P, JPO_PTS pts, jpo_u32 off, jpo_u32 n, real inv_sq_thr, real bound,
-                          jpo_u32 start, jpo_u32 pre_k, jpo_u32 pre_min) {
+// Sampson error of the pairs pts[off + 4 i ..] against the relative pose P (12) and its essential
+// matrix E (9); a pair within the threshold that fails cheirality counts as an outlier (as PoseLib).
+JPO_FN real jpo_score_rel_e(JPO_P const real* P, JPO_P const real* E, JPO_PTS pts, jpo_u32 off, jpo_u32 n,
+                            real inv_sq_thr, real bound, jpo_u32 start, jpo_u32 pre_k, jpo_u32 pre_min) {
   real score = JPO_C(0.0);
   jpo_u32 inl = 0U;
-  // E = [t]x R
-  real e0 = -P[11] * P[3] + P[10] * P[6];
-  real e1 = -P[11] * P[4] + P[10] * P[7];
-  real e2 = -P[11] * P[5] + P[10] * P[8];
-  real e3 = P[11] * P[0] - P[9] * P[6];
-  real e4 = P[11] * P[1] - P[9] * P[7];
-  real e5 = P[11] * P[2] - P[9] * P[8];
-  real e6 = -P[10] * P[0] + P[9] * P[3];
-  real e7 = -P[10] * P[1] + P[9] * P[4];
-  real e8 = -P[10] * P[2] + P[9] * P[5];
+  real sq_thr = JPO_C(1.0) / inv_sq_thr;
+  real e0 = E[0], e1 = E[1], e2 = E[2], e3 = E[3], e4 = E[4], e5 = E[5], e6 = E[6], e7 = E[7], e8 = E[8];
   for (jpo_u32 i = 0; i < n; ++i) {
     jpo_u32 pi = start + i;
     if (pi >= n) pi -= n;
@@ -956,13 +926,14 @@ JPO_FN real jpo_score_rel(JPO_P const real* P, JPO_PTS pts, jpo_u32 off, jpo_u32
     real b0 = e0 * x2 + e3 * y2 + e6;
     real b1 = e1 * x2 + e4 * y2 + e7;
     real Cc = x2 * a0 + y2 * a1 + a2;
-    real r2 = Cc * Cc / (a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1) * inv_sq_thr;
+    real c2 = Cc * Cc;
+    real den = (a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1) * sq_thr;
     real add = JPO_C(1.0);  // NaN counts as an outlier
-    if (r2 < JPO_C(1.0)) {
-      real i1 = JPO_C(1.0) / JPO_SQRT(x1 * x1 + y1 * y1 + JPO_C(1.0));
-      real i2 = JPO_C(1.0) / JPO_SQRT(x2 * x2 + y2 * y2 + JPO_C(1.0));
+    if (c2 < den) {
+      real i1 = JPO_RSQRT(x1 * x1 + y1 * y1 + JPO_C(1.0));
+      real i2 = JPO_RSQRT(x2 * x2 + y2 * y2 + JPO_C(1.0));
       if (jpo_cheirality(P, x1 * i1, y1 * i1, i1, x2 * i2, y2 * i2, i2) != 0) {
-        add = r2;
+        add = c2 / den;
         inl += 1U;
       }
     }
@@ -975,11 +946,27 @@ JPO_FN real jpo_score_rel(JPO_P const real* P, JPO_PTS pts, jpo_u32 off, jpo_u32
   return score;
 }
 
+JPO_FN real jpo_score_rel(JPO_P const real* P, JPO_PTS pts, jpo_u32 off, jpo_u32 n, real inv_sq_thr, real bound,
+                          jpo_u32 start, jpo_u32 pre_k, jpo_u32 pre_min) {
+  real E[9];
+  E[0] = -P[11] * P[3] + P[10] * P[6];
+  E[1] = -P[11] * P[4] + P[10] * P[7];
+  E[2] = -P[11] * P[5] + P[10] * P[8];
+  E[3] = P[11] * P[0] - P[9] * P[6];
+  E[4] = P[11] * P[1] - P[9] * P[7];
+  E[5] = P[11] * P[2] - P[9] * P[8];
+  E[6] = -P[10] * P[0] + P[9] * P[3];
+  E[7] = -P[10] * P[1] + P[9] * P[4];
+  E[8] = -P[10] * P[2] + P[9] * P[5];
+  return jpo_score_rel_e(P, E, pts, off, n, inv_sq_thr, bound, start, pre_k, pre_min);
+}
+
 // Reprojection error on the normalized image plane of pts[off + 5 i ..] against the pose P (12).
 JPO_FN real jpo_score_abs(JPO_P const real* P, JPO_PTS pts, jpo_u32 off, jpo_u32 n, real inv_sq_thr, real bound,
                           jpo_u32 start, jpo_u32 pre_k, jpo_u32 pre_min) {
   real score = JPO_C(0.0);
   jpo_u32 inl = 0U;
+  real sq_thr = JPO_C(1.0) / inv_sq_thr;
   real r0 = P[0], r1 = P[1], r2 = P[2], r3 = P[3], r4 = P[4], r5 = P[5], r6 = P[6], r7 = P[7], r8 = P[8];
   real t0 = P[9], t1 = P[10], t2 = P[11];
   for (jpo_u32 i = 0; i < n; ++i) {
@@ -992,12 +979,12 @@ JPO_FN real jpo_score_abs(JPO_P const real* P, JPO_PTS pts, jpo_u32 off, jpo_u32
     real z2 = r6 * X + r7 * Y + r8 * Z + t2;
     real e2 = JPO_C(1.0);
     if (z2 > JPO_C(0.0)) {
-      real inv = JPO_C(1.0) / z2;
-      real d0 = z0 * inv - pts[o];
-      real d1 = z1 * inv - pts[o + 1];
-      real v = (d0 * d0 + d1 * d1) * inv_sq_thr;
-      if (v < JPO_C(1.0)) {
-        e2 = v;
+      real d0 = z0 - z2 * pts[o];
+      real d1 = z1 - z2 * pts[o + 1];
+      real num = d0 * d0 + d1 * d1;
+      real den = z2 * z2 * sq_thr;
+      if (num < den) {
+        e2 = num / den;
         inl += 1U;
       }
     }
@@ -1021,8 +1008,8 @@ JPO_FN void jpo_rel_sample(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jp
   for (int k = 0; k < 5; ++k) {
     jpo_u32 o = off + JPO_REL_STRIDE * idx[k];
     real x1 = pts[o], y1 = pts[o + 1], x2 = pts[o + 2], y2 = pts[o + 3];
-    real i1 = JPO_C(1.0) / JPO_SQRT(x1 * x1 + y1 * y1 + JPO_C(1.0));
-    real i2 = JPO_C(1.0) / JPO_SQRT(x2 * x2 + y2 * y2 + JPO_C(1.0));
+    real i1 = JPO_RSQRT(x1 * x1 + y1 * y1 + JPO_C(1.0));
+    real i2 = JPO_RSQRT(x2 * x2 + y2 * y2 + JPO_C(1.0));
     b1[3 * k] = x1 * i1;
     b1[3 * k + 1] = y1 * i1;
     b1[3 * k + 2] = i1;
@@ -1032,11 +1019,13 @@ JPO_FN void jpo_rel_sample(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jp
   }
 }
 
-// The motions of sample solution e that put all five sample points in front of both cameras, scored;
-// the solution index is 4 e + k.
+// Decompose E into its two rotations (R0, R1 via sg = +1, -1) and unit translation w2, check cheirality
+// on the five sample points (testing +t and -t simultaneously on point 0 with early break), and score
+// any surviving pose using Es directly.
 JPO_FN real jpo_rel_hypothesis(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jpo_u32 problem, jpo_u32 iter,
                                real inv_sq_thr, real bound, jpo_u32 pre_k, jpo_u32 pre_min, JPO_P int* best_sol) {
-  jpo_u32 start = jpo_hash(jpo_sample_base(seed, problem, iter) ^ 0x5bd1e995U) % n;
+  // Warp/group-uniform start offset (32-hypothesis groups) for coalesced GPU point reads.
+  jpo_u32 start = jpo_hash(jpo_sample_base(seed, problem, iter & ~31U) ^ 0x5bd1e995U) % n;
   real b1[15], b2[15];
   real E[9 * JPO_MAX_E];
   jpo_rel_sample(pts, off, n, seed, problem, iter, b1, b2);
@@ -1048,19 +1037,40 @@ JPO_FN real jpo_rel_hypothesis(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed
     real P4[48];
     for (int i = 0; i < 9; ++i) Es[i] = E[9 * s + i];
     jpo_essential_poses(Es, P4);
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < 2; ++k) {
+      int o = 24 * k;
+      // Check point 0 for both +t (j=0) and -t (j=1): flipping t negates both depths l1, l2.
+      real r0 = P4[o + 0] * b1[0] + P4[o + 1] * b1[1] + P4[o + 2] * b1[2];
+      real r1 = P4[o + 3] * b1[0] + P4[o + 4] * b1[1] + P4[o + 5] * b1[2];
+      real r2 = P4[o + 6] * b1[0] + P4[o + 7] * b1[1] + P4[o + 8] * b1[2];
+      real a = -(r0 * b2[0] + r1 * b2[1] + r2 * b2[2]);
+      real bb1 = -(r0 * P4[o + 9] + r1 * P4[o + 10] + r2 * P4[o + 11]);
+      real bb2 = b2[0] * P4[o + 9] + b2[1] * P4[o + 10] + b2[2] * P4[o + 11];
+      real l1 = bb1 - a * bb2;
+      real l2 = -a * bb1 + bb2;
+      real md = JPO_C(0.01) * (JPO_C(1.0) - a * a);
+      int j = -1;
+      if (l1 > md && l2 > md)
+        j = 0;
+      else if (-l1 > md && -l2 > md)
+        j = 1;
+      if (j < 0) continue;
       real Ps[12];
-      for (int i = 0; i < 12; ++i) Ps[i] = P4[12 * k + i];
+      int po = o + 12 * j;
+      for (int i = 0; i < 12; ++i) Ps[i] = P4[po + i];
       int front = 1;
-      for (int j = 0; j < 5; ++j) {
-        if (jpo_cheirality(Ps, b1[3 * j], b1[3 * j + 1], b1[3 * j + 2], b2[3 * j], b2[3 * j + 1], b2[3 * j + 2]) == 0)
+      for (int pt = 1; pt < 5; ++pt) {
+        if (jpo_cheirality(Ps, b1[3 * pt], b1[3 * pt + 1], b1[3 * pt + 2], b2[3 * pt], b2[3 * pt + 1], b2[3 * pt + 2]) ==
+            0) {
           front = 0;
+          break;
+        }
       }
       if (front == 0) continue;
-      real sc = jpo_score_rel(Ps, pts, off, n, inv_sq_thr, best < bound ? best : bound, start, pre_k, pre_min);
+      real sc = jpo_score_rel_e(Ps, Es, pts, off, n, inv_sq_thr, best < bound ? best : bound, start, pre_k, pre_min);
       if (sc < best) {
         best = sc;
-        best_sol[0] = 4 * s + k;
+        best_sol[0] = 4 * s + 2 * k + j;
       }
     }
   }
@@ -1092,7 +1102,7 @@ JPO_FN void jpo_abs_sample(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jp
   for (int k = 0; k < 3; ++k) {
     jpo_u32 o = off + JPO_ABS_STRIDE * idx[k];
     real x = pts[o], y = pts[o + 1];
-    real inv = JPO_C(1.0) / JPO_SQRT(x * x + y * y + JPO_C(1.0));
+    real inv = JPO_RSQRT(x * x + y * y + JPO_C(1.0));
     xs[3 * k] = x * inv;
     xs[3 * k + 1] = y * inv;
     xs[3 * k + 2] = inv;
@@ -1104,7 +1114,7 @@ JPO_FN void jpo_abs_sample(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jp
 
 JPO_FN real jpo_abs_hypothesis(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jpo_u32 problem, jpo_u32 iter,
                                real inv_sq_thr, real bound, jpo_u32 pre_k, jpo_u32 pre_min, JPO_P int* best_sol) {
-  jpo_u32 start = jpo_hash(jpo_sample_base(seed, problem, iter) ^ 0x5bd1e995U) % n;
+  jpo_u32 start = jpo_hash(jpo_sample_base(seed, problem, iter & ~31U) ^ 0x5bd1e995U) % n;
   real xs[9], Xs[9];
   real P[12 * JPO_MAX_P];
   jpo_abs_sample(pts, off, n, seed, problem, iter, xs, Xs);

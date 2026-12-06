@@ -1,8 +1,9 @@
 
 // ---------------------------------------------------------------------------------------------------
-// Entry points. A round is two dispatches: jpo_round_* runs one thread per hypothesis (x) and item (y)
-// and writes its score and solution index; jpo_select_* runs one thread per item, finds the best
-// hypothesis and solves it once more for the model.
+// Entry points. One dispatch per round: each threadgroup of 256 threads evaluates 256 hypotheses of
+// one item (gid.y), reduces to the threadgroup's best (keeping the lower hypothesis index on ties),
+// and writes one JpoBlockBest entry. The host reduces the few blocks per item and solves the winning
+// hypothesis once for its model.
 
 struct JpoItem {
   uint first;      // first point of the problem
@@ -19,97 +20,79 @@ struct JpoItem {
 
 struct JpoParams {
   uint seed;
-  uint round;      // hypotheses per item in the grid
+  uint blocks_per_item;  // threadgroups along x per item
 };
 
-struct JpoResult {
+struct JpoBlockBest {
   float score;
-  uint iter;
+  uint h;
   int sol;
   uint pad;
-  float model[12];
 };
 
+static inline void jpo_reduce_block(uint lid, uint tid_x, float sc, int s, uint out_idx, uint half_block,
+                                    threadgroup float* tg_score, threadgroup uint* tg_h,
+                                    threadgroup int* tg_sol, device JpoBlockBest* out) {
+  tg_score[lid] = s >= 0 ? sc : JPO_BIG;
+  tg_h[lid] = tid_x;
+  tg_sol[lid] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint stride = half_block; stride > 0u; stride >>= 1u) {
+    if (lid < stride) {
+      int sb = tg_sol[lid + stride];
+      if (sb >= 0) {
+        float sc_a = tg_score[lid];
+        float sc_b = tg_score[lid + stride];
+        int sa = tg_sol[lid];
+        uint ha = tg_h[lid];
+        uint hb = tg_h[lid + stride];
+        if (sa < 0 || sc_b < sc_a || (sc_b == sc_a && hb < ha)) {
+          tg_score[lid] = sc_b;
+          tg_h[lid] = hb;
+          tg_sol[lid] = sb;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (lid == 0u) {
+    out[out_idx].score = tg_score[0];
+    out[out_idx].h = tg_h[0];
+    out[out_idx].sol = tg_sol[0];
+    out[out_idx].pad = 0u;
+  }
+}
+
 kernel void jpo_round_rel(const device float* pts [[buffer(0)]], const device JpoItem* items [[buffer(1)]],
-                          device float* score [[buffer(2)]], device int* sol [[buffer(3)]],
-                          constant JpoParams& prm [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
-  JpoItem it = items[gid.y];
-  if (gid.x >= it.count) return;
+                          device JpoBlockBest* out [[buffer(2)]], constant JpoParams& prm [[buffer(3)]],
+                          uint2 gid [[thread_position_in_grid]], uint2 tg_id [[threadgroup_position_in_grid]],
+                          uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup float tg_score[64];
+  threadgroup uint tg_h[64];
+  threadgroup int tg_sol[64];
+  JpoItem it = items[tg_id.y];
   int s = -1;
-  float sc = jpo_rel_hypothesis(pts, it.first * JPO_REL_STRIDE, it.n, prm.seed, it.problem, it.iter0 + gid.x,
-                                it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s);
-  uint o = gid.y * prm.round + gid.x;
-  score[o] = sc;
-  sol[o] = s;
+  float sc = JPO_BIG;
+  if (gid.x < it.count) {
+    sc = jpo_rel_hypothesis(pts, it.first * JPO_REL_STRIDE, it.n, prm.seed, it.problem, it.iter0 + gid.x,
+                            it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s);
+  }
+  jpo_reduce_block(lid, gid.x, sc, s, tg_id.y * prm.blocks_per_item + tg_id.x, 32u, tg_score, tg_h, tg_sol, out);
 }
 
 kernel void jpo_round_abs(const device float* pts [[buffer(0)]], const device JpoItem* items [[buffer(1)]],
-                          device float* score [[buffer(2)]], device int* sol [[buffer(3)]],
-                          constant JpoParams& prm [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
-  JpoItem it = items[gid.y];
-  if (gid.x >= it.count) return;
+                          device JpoBlockBest* out [[buffer(2)]], constant JpoParams& prm [[buffer(3)]],
+                          uint2 gid [[thread_position_in_grid]], uint2 tg_id [[threadgroup_position_in_grid]],
+                          uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup float tg_score[256];
+  threadgroup uint tg_h[256];
+  threadgroup int tg_sol[256];
+  JpoItem it = items[tg_id.y];
   int s = -1;
-  float sc = jpo_abs_hypothesis(pts, it.first * JPO_ABS_STRIDE, it.n, prm.seed, it.problem, it.iter0 + gid.x,
-                                it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s);
-  uint o = gid.y * prm.round + gid.x;
-  score[o] = sc;
-  sol[o] = s;
-}
-
-static inline void jpo_best(const device float* score, const device int* sol, uint o, uint count, thread float* best,
-                            thread uint* best_h, thread int* best_sol) {
-  best[0] = JPO_BIG;
-  best_h[0] = 0;
-  best_sol[0] = -1;
-  for (uint h = 0; h < count; ++h) {  // in iteration order: a tie keeps the earlier hypothesis
-    int s = sol[o + h];
-    float sc = score[o + h];
-    if (s >= 0 && sc < best[0]) {
-      best[0] = sc;
-      best_h[0] = h;
-      best_sol[0] = s;
-    }
+  float sc = JPO_BIG;
+  if (gid.x < it.count) {
+    sc = jpo_abs_hypothesis(pts, it.first * JPO_ABS_STRIDE, it.n, prm.seed, it.problem, it.iter0 + gid.x,
+                            it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s);
   }
-}
-
-kernel void jpo_select_rel(const device float* pts [[buffer(0)]], const device JpoItem* items [[buffer(1)]],
-                           const device float* score [[buffer(2)]], const device int* sol [[buffer(3)]],
-                           constant JpoParams& prm [[buffer(4)]], device JpoResult* out [[buffer(5)]],
-                           uint gid [[thread_position_in_grid]]) {
-  JpoItem it = items[gid];
-  float best;
-  uint h;
-  int s;
-  jpo_best(score, sol, gid * prm.round, it.count, &best, &h, &s);
-  float m[12];
-  for (int i = 0; i < 12; ++i) m[i] = 0.0f;
-  if (s >= 0) {
-    if (jpo_rel_model(pts, it.first * JPO_REL_STRIDE, it.n, prm.seed, it.problem, it.iter0 + h, s, m) == 0) s = -1;
-  }
-  out[gid].score = s >= 0 ? best : JPO_BIG;
-  out[gid].iter = it.iter0 + h;
-  out[gid].sol = s;
-  out[gid].pad = 0;
-  for (int i = 0; i < 12; ++i) out[gid].model[i] = m[i];
-}
-
-kernel void jpo_select_abs(const device float* pts [[buffer(0)]], const device JpoItem* items [[buffer(1)]],
-                           const device float* score [[buffer(2)]], const device int* sol [[buffer(3)]],
-                           constant JpoParams& prm [[buffer(4)]], device JpoResult* out [[buffer(5)]],
-                           uint gid [[thread_position_in_grid]]) {
-  JpoItem it = items[gid];
-  float best;
-  uint h;
-  int s;
-  jpo_best(score, sol, gid * prm.round, it.count, &best, &h, &s);
-  float m[12];
-  for (int i = 0; i < 12; ++i) m[i] = 0.0f;
-  if (s >= 0) {
-    if (jpo_abs_model(pts, it.first * JPO_ABS_STRIDE, it.n, prm.seed, it.problem, it.iter0 + h, s, m) == 0) s = -1;
-  }
-  out[gid].score = s >= 0 ? best : JPO_BIG;
-  out[gid].iter = it.iter0 + h;
-  out[gid].sol = s;
-  out[gid].pad = 0;
-  for (int i = 0; i < 12; ++i) out[gid].model[i] = m[i];
+  jpo_reduce_block(lid, gid.x, sc, s, tg_id.y * prm.blocks_per_item + tg_id.x, 128u, tg_score, tg_h, tg_sol, out);
 }
