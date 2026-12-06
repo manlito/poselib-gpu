@@ -42,10 +42,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Relative links must point at files in the repository; external links must answer.
+      # dawn.googlesource.com intermittently returns 503 to GitHub Actions runner IPs (returns 200 to browsers).
       - name: Check links
         uses: lycheeverse/lychee-action@v2
         with:
-          args: --no-progress './**/*.md'
+          args: --no-progress --max-retries 3 --retry-wait-time 2 --exclude '^https://dawn\.googlesource\.com/dawn$' './**/*.md'
           fail: true
 
   site:
