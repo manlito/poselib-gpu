@@ -151,6 +151,63 @@ inline double fisheye_theta_d(const double* k, double theta) {
   return theta * (1.0 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))));
 }
 
+inline double fisheye_dtheta_d(const double* k, double theta) {
+  const double t2 = theta * theta;
+  return 1.0 + t2 * (3.0 * k[0] + t2 * (5.0 * k[1] + t2 * (7.0 * k[2] + t2 * 9.0 * k[3])));
+}
+
+// Distorted normalized (ud, vd) and analytic 2x2 Jacobian d(ud, vd)/d(u, v) = {j00, j01, j10, j11}.
+inline void distort_with_jac(const jpo_camera& cam, double u, double v, double* ud, double* vd, double J[4]) {
+  const double* p = cam.params;
+  const double u2 = u * u, v2 = v * v, r2 = u2 + v2;
+  switch (cam.model) {
+    case JPO_SIMPLE_RADIAL: {
+      const double k = p[3];
+      const double s = 1.0 + k * r2;
+      const double ds = 2.0 * k;
+      *ud = u * s;
+      *vd = v * s;
+      J[0] = s + u2 * ds;
+      J[1] = u * v * ds;
+      J[2] = J[1];
+      J[3] = s + v2 * ds;
+      return;
+    }
+    case JPO_RADIAL: {
+      const double k1 = p[3], k2 = p[4];
+      const double s = 1.0 + r2 * (k1 + k2 * r2);
+      const double ds = 2.0 * (k1 + 2.0 * k2 * r2);
+      *ud = u * s;
+      *vd = v * s;
+      J[0] = s + u2 * ds;
+      J[1] = u * v * ds;
+      J[2] = J[1];
+      J[3] = s + v2 * ds;
+      return;
+    }
+    case JPO_OPENCV: {
+      const double k1 = p[4], k2 = p[5], p1 = p[6], p2 = p[7];
+      const double s = 1.0 + r2 * (k1 + k2 * r2);
+      const double ds = 2.0 * (k1 + 2.0 * k2 * r2);
+      const double uv = u * v;
+      *ud = u * s + 2.0 * p1 * uv + p2 * (r2 + 2.0 * u2);
+      *vd = v * s + 2.0 * p2 * uv + p1 * (r2 + 2.0 * v2);
+      J[0] = s + u2 * ds + 2.0 * p1 * v + 6.0 * p2 * u;
+      J[1] = uv * ds + 2.0 * p1 * u + 2.0 * p2 * v;
+      J[2] = J[1];
+      J[3] = s + v2 * ds + 2.0 * p2 * u + 6.0 * p1 * v;
+      return;
+    }
+    default:
+      *ud = u;
+      *vd = v;
+      J[0] = 1.0;
+      J[1] = 0.0;
+      J[2] = 0.0;
+      J[3] = 1.0;
+  }
+}
+
 }  // namespace
 
 int camera_param_count(int model) {
@@ -188,9 +245,8 @@ bool camera_unproject(const jpo_camera& cam, double px, double py, double* x, do
     }
     double theta = rd;
     for (int i = 0; i < 20; ++i) {
-      const double h = 1e-6;
       const double f = fisheye_theta_d(p + 4, theta) - rd;
-      const double df = (fisheye_theta_d(p + 4, theta + h) - fisheye_theta_d(p + 4, theta - h)) / (2.0 * h);
+      const double df = fisheye_dtheta_d(p + 4, theta);
       if (!(std::abs(df) > 1e-12)) break;
       const double step = f / df;
       theta -= step;
@@ -211,20 +267,42 @@ bool camera_unproject(const jpo_camera& cam, double px, double py, double* x, do
     *y = vd;
     return true;
   }
-  // Newton on distort(u, v) = (ud, vd), numeric Jacobian.
+  // 1D analytic Newton for pure radial models.
+  if (cam.model == JPO_SIMPLE_RADIAL || cam.model == JPO_RADIAL) {
+    const double rd = std::sqrt(ud * ud + vd * vd);
+    if (rd < 1e-12) {
+      *x = ud;
+      *y = vd;
+      return true;
+    }
+    const double k1 = p[3];
+    const double k2 = cam.model == JPO_RADIAL ? p[4] : 0.0;
+    double r = rd;
+    for (int i = 0; i < 20; ++i) {
+      const double r2 = r * r;
+      const double f = r * (1.0 + r2 * (k1 + k2 * r2)) - rd;
+      const double df = 1.0 + r2 * (3.0 * k1 + 5.0 * k2 * r2);
+      if (!(std::abs(df) > 1e-12)) break;
+      const double step = f / df;
+      r -= step;
+      if (std::abs(step) < 1e-14) break;
+    }
+    const double s = r / rd;
+    *x = ud * s;
+    *y = vd * s;
+    return std::isfinite(*x) && std::isfinite(*y);
+  }
+  // Analytic 2x2 Newton on distort(u, v) = (ud, vd) for OPENCV.
   double u = ud, v = vd;
   for (int i = 0; i < 25; ++i) {
-    double fu, fv, fu_u, fv_u, fu_v, fv_v;
-    const double h = 1e-7;
-    distort(cam, u, v, &fu, &fv);
-    distort(cam, u + h, v, &fu_u, &fv_u);
-    distort(cam, u, v + h, &fu_v, &fv_v);
-    const double j00 = (fu_u - fu) / h, j10 = (fv_u - fv) / h, j01 = (fu_v - fu) / h, j11 = (fv_v - fv) / h;
-    const double det = j00 * j11 - j01 * j10;
+    double fu, fv, J[4];
+    distort_with_jac(cam, u, v, &fu, &fv, J);
+    const double det = J[0] * J[3] - J[1] * J[2];
     if (!(std::abs(det) > 1e-12)) break;
     const double ru = fu - ud, rv = fv - vd;
-    const double du = (j11 * ru - j01 * rv) / det;
-    const double dv = (-j10 * ru + j00 * rv) / det;
+    const double idet = 1.0 / det;
+    const double du = (J[3] * ru - J[1] * rv) * idet;
+    const double dv = (-J[2] * ru + J[0] * rv) * idet;
     u -= du;
     v -= dv;
     if (du * du + dv * dv < 1e-28) break;
@@ -438,15 +516,6 @@ inline void bearings(const double* p, double* b1, double* b2) {
   b2[1] = p[3] * i2;
   b2[2] = i2;
 }
-inline double sampson_sq(const double* E, const double* p) {
-  const double a0 = E[0] * p[0] + E[1] * p[1] + E[2];
-  const double a1 = E[3] * p[0] + E[4] * p[1] + E[5];
-  const double a2 = E[6] * p[0] + E[7] * p[1] + E[8];
-  const double b0 = E[0] * p[2] + E[3] * p[3] + E[6];
-  const double b1 = E[1] * p[2] + E[4] * p[3] + E[7];
-  const double C = p[2] * a0 + p[3] * a1 + a2;
-  return C * C / (a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1);
-}
 }  // namespace
 
 double score_relpose(const RelPose& pose, const double* pts, size_t n, double sq_thr, size_t* n_inliers,
@@ -455,16 +524,26 @@ double score_relpose(const RelPose& pose, const double* pts, size_t n, double sq
   essential_from_pose(pose, E);
   double score = 0.0;
   size_t count = 0;
+  const double inv = 1.0 / sq_thr;
   for (size_t i = 0; i < n; ++i) {
     const double* p = pts + 4 * i;
-    const double r2 = sampson_sq(E, p);
-    bool in = r2 < sq_thr;
+    const double a0 = E[0] * p[0] + E[1] * p[1] + E[2];
+    const double a1 = E[3] * p[0] + E[4] * p[1] + E[5];
+    const double a2 = E[6] * p[0] + E[7] * p[1] + E[8];
+    const double b0 = E[0] * p[2] + E[3] * p[3] + E[6];
+    const double b1 = E[1] * p[2] + E[4] * p[3] + E[7];
+    const double C = p[2] * a0 + p[3] * a1 + a2;
+    const double den = a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1;
+    const double c2 = C * C;
+    bool in = c2 < sq_thr * den;
+    double r2 = 0.0;
     if (in) {
-      double b1[3], b2[3];
-      bearings(p, b1, b2);
-      in = check_cheirality(pose, b1, b2);
+      double b1v[3], b2v[3];
+      bearings(p, b1v, b2v);
+      in = check_cheirality(pose, b1v, b2v);
+      if (in) r2 = c2 / den;
     }
-    score += in ? r2 / sq_thr : 1.0;
+    score += in ? r2 * inv : 1.0;
     count += in ? 1 : 0;
     if (inliers) inliers[i] = in ? 1 : 0;
   }
@@ -516,33 +595,38 @@ void refine_relpose(RelPose* pose, const double* pts, size_t n, double sq_thr, i
       const double b1 = E[1] * p[2] + E[4] * p[3] + E[7];
       const double C = p[2] * a0 + p[3] * a1 + a2;
       const double D = a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1;
-      const double r2 = C * C / D;
-      if (!(r2 < sq_thr)) {
+      const double c2 = C * C;
+      if (!(c2 < sq_thr * D)) {
         cost += 1.0;
         continue;
       }
+      const double invD = 1.0 / D;
+      const double r2 = c2 * invD;
       cost += r2 * inv;
-      const double isd = 1.0 / std::sqrt(D);
+      const double isd = std::sqrt(invD);
       const double r = C * isd;
-      const double a[2] = {a0, a1}, b[2] = {b0, b1};
+      const double half_r_invD = 0.5 * r * invD;
+      const double a0x = 2.0 * a0, a1x = 2.0 * a1, b0x = 2.0 * b0, b1x = 2.0 * b1;
       double J[5];
       for (int k = 0; k < 5; ++k) {
-        double dC = 0.0, dD = 0.0;
-        for (int row = 0; row < 3; ++row) {
-          for (int col = 0; col < 3; ++col) {
-            const double de = dE[k][3 * row + col];
-            dC += de * x2[row] * x1[col];
-            if (row < 2) dD += 2.0 * a[row] * x1[col] * de;
-            if (col < 2) dD += 2.0 * b[col] * x2[row] * de;
-          }
-        }
-        J[k] = dC * isd - 0.5 * r * dD / D;
+        const double* de = dE[k];
+        const double da0 = de[0] * x1[0] + de[1] * x1[1] + de[2];
+        const double da1 = de[3] * x1[0] + de[4] * x1[1] + de[5];
+        const double da2 = de[6] * x1[0] + de[7] * x1[1] + de[8];
+        const double db0 = de[0] * x2[0] + de[3] * x2[1] + de[6];
+        const double db1 = de[1] * x2[0] + de[4] * x2[1] + de[7];
+        const double dC = x2[0] * da0 + x2[1] * da1 + da2;
+        const double dD = a0x * da0 + a1x * da1 + b0x * db0 + b1x * db1;
+        J[k] = dC * isd - half_r_invD * dD;
       }
       for (int k = 0; k < 5; ++k) {
-        Jtr[k] += J[k] * r * inv;
-        for (int l = 0; l < 5; ++l) JtJ[5 * k + l] += J[k] * J[l] * inv;
+        const double jw = J[k] * inv;
+        Jtr[k] += jw * r;
+        for (int l = k; l < 5; ++l) JtJ[5 * k + l] += jw * J[l];
       }
     }
+    for (int k = 0; k < 5; ++k)
+      for (int l = 0; l < k; ++l) JtJ[5 * k + l] = JtJ[5 * l + k];
     return cost;
   };
   auto apply = [](const RelPose& s, const double* d) {
@@ -591,7 +675,6 @@ double score_abspose(const AbsPose& pose, const double* pts, size_t n, double sq
                      uint8_t* inliers) {
   double score = 0.0;
   size_t count = 0;
-  const double inv = 1.0 / sq_thr;
   for (size_t i = 0; i < n; ++i) {
     const double* p = pts + 5 * i;
     double Z[3];
@@ -600,13 +683,17 @@ double score_abspose(const AbsPose& pose, const double* pts, size_t n, double sq
     Z[1] += pose.t[1];
     Z[2] += pose.t[2];
     bool in = false;
-    double r2 = 0.0;
+    double s = 1.0;
     if (Z[2] > 0.0) {
-      const double d0 = Z[0] / Z[2] - p[0], d1 = Z[1] / Z[2] - p[1];
-      r2 = d0 * d0 + d1 * d1;
-      in = r2 < sq_thr;
+      const double d0 = Z[0] - Z[2] * p[0], d1 = Z[1] - Z[2] * p[1];
+      const double num = d0 * d0 + d1 * d1;
+      const double den = Z[2] * Z[2] * sq_thr;
+      if (num < den) {
+        in = true;
+        s = num / den;
+      }
     }
-    score += in ? r2 * inv : 1.0;
+    score += s;
     count += in ? 1 : 0;
     if (inliers) inliers[i] = in ? 1 : 0;
   }
@@ -643,8 +730,9 @@ inline void add_abs_residual(const double* Z, const double* RX, const double r[2
   }
   for (int k = 0; k < 2; ++k)
     for (int a = 0; a < 6; ++a) {
-      Jtr[a] += J[k][a] * r[k] * w;
-      for (int b = 0; b < 6; ++b) JtJ[6 * a + b] += J[k][a] * J[k][b] * w;
+      const double jw = J[k][a] * w;
+      Jtr[a] += jw * r[k];
+      for (int b = a; b < 6; ++b) JtJ[6 * a + b] += jw * J[k][b];
     }
 }
 }  // namespace
@@ -675,6 +763,8 @@ void refine_abspose(AbsPose* pose, const double* pts, size_t n, double sq_thr, i
       const double Jz[6] = {iz, 0.0, -Z[0] * iz * iz, 0.0, iz, -Z[1] * iz * iz};
       add_abs_residual(Z, RX, r, Jz, inv, JtJ, Jtr);
     }
+    for (int a = 0; a < 6; ++a)
+      for (int b = 0; b < a; ++b) JtJ[6 * a + b] = JtJ[6 * b + a];
     return cost;
   };
   levenberg_marquardt<6>(pose, accum, apply_abs, max_iterations);
@@ -684,6 +774,7 @@ double score_abspose_px(const AbsPose& pose, const jpo_camera& cam, const double
                         double sq_thr_px, size_t* n_inliers, uint8_t* inliers) {
   double score = 0.0;
   size_t count = 0;
+  const double inv = 1.0 / sq_thr_px;
   for (size_t i = 0; i < n; ++i) {
     double Z[3], px, py;
     mat3_vec(pose.R, xyz + 3 * i, Z);
@@ -697,7 +788,7 @@ double score_abspose_px(const AbsPose& pose, const jpo_camera& cam, const double
       r2 = d0 * d0 + d1 * d1;
       in = r2 < sq_thr_px;
     }
-    score += in ? r2 / sq_thr_px : 1.0;
+    score += in ? r2 * inv : 1.0;
     count += in ? 1 : 0;
     if (inliers) inliers[i] = in ? 1 : 0;
   }
@@ -707,19 +798,77 @@ double score_abspose_px(const AbsPose& pose, const jpo_camera& cam, const double
 
 void refine_abspose_px(AbsPose* pose, const jpo_camera& cam, const double* xy, const double* xyz, size_t n,
                        double sq_thr_px, int max_iterations) {
+  const double fx = cam.params[0];
+  const double fy = two_focals(cam.model) ? cam.params[1] : cam.params[0];
+  const double cx = two_focals(cam.model) ? cam.params[2] : cam.params[1];
+  const double cy = two_focals(cam.model) ? cam.params[3] : cam.params[2];
   auto accum = [&](const AbsPose& s, double* JtJ, double* Jtr) {
     for (int i = 0; i < 36; ++i) JtJ[i] = 0.0;
     for (int i = 0; i < 6; ++i) Jtr[i] = 0.0;
     double cost = 0.0;
     const double inv = 1.0 / sq_thr_px;
     for (size_t i = 0; i < n; ++i) {
-      double RX[3], px, py;
+      double RX[3];
       mat3_vec(s.R, xyz + 3 * i, RX);
       const double Z[3] = {RX[0] + s.t[0], RX[1] + s.t[1], RX[2] + s.t[2]};
-      if (!camera_project(cam, Z, &px, &py)) {
-        cost += 1.0;
-        continue;
+      double ud, vd, Jz[6];
+      if (cam.model == JPO_OPENCV_FISHEYE) {
+        const double r2xy = Z[0] * Z[0] + Z[1] * Z[1];
+        const double rr = std::sqrt(r2xy);
+        if (rr < 1e-12 * std::abs(Z[2]) || rr == 0.0) {
+          if (!(Z[2] > 0.0)) {
+            cost += 1.0;
+            continue;
+          }
+          const double iz = 1.0 / Z[2];
+          ud = Z[0] * iz;
+          vd = Z[1] * iz;
+          Jz[0] = fx * iz;
+          Jz[1] = 0.0;
+          Jz[2] = -fx * ud * iz;
+          Jz[3] = 0.0;
+          Jz[4] = fy * iz;
+          Jz[5] = -fy * vd * iz;
+        } else {
+          const double inv_r = 1.0 / rr;
+          const double theta = std::atan2(rr, Z[2]);
+          const double td = fisheye_theta_d(cam.params + 4, theta);
+          const double dtd = fisheye_dtheta_d(cam.params + 4, theta);
+          const double sc = td * inv_r;
+          ud = Z[0] * sc;
+          vd = Z[1] * sc;
+          const double r3d2 = r2xy + Z[2] * Z[2];
+          const double inv_r3d2 = 1.0 / r3d2;
+          // d(theta)/dZ = [X*Z/(r*r3d2), Y*Z/(r*r3d2), -r/r3d2]
+          // d(sc)/dr = (dtd * Z / r3d2 - sc) / r, d(sc)/dZ = -dtd / r3d2
+          const double dsc_dr_over_r = (dtd * Z[2] * inv_r3d2 - sc) * inv_r * inv_r;
+          const double dsc_dz = -dtd * inv_r3d2;
+          Jz[0] = fx * (sc + Z[0] * Z[0] * dsc_dr_over_r);
+          Jz[1] = fx * (Z[0] * Z[1] * dsc_dr_over_r);
+          Jz[2] = fx * (Z[0] * dsc_dz);
+          Jz[3] = fy * (Z[0] * Z[1] * dsc_dr_over_r);
+          Jz[4] = fy * (sc + Z[1] * Z[1] * dsc_dr_over_r);
+          Jz[5] = fy * (Z[1] * dsc_dz);
+        }
+      } else {
+        if (!(Z[2] > 0.0)) {
+          cost += 1.0;
+          continue;
+        }
+        const double iz = 1.0 / Z[2];
+        const double u = Z[0] * iz, v = Z[1] * iz;
+        double Jd[4];
+        distort_with_jac(cam, u, v, &ud, &vd, Jd);
+        // Jz = diag(fx, fy) * Jd * [iz, 0, -u*iz; 0, iz, -v*iz]
+        const double fxi = fx * iz, fyi = fy * iz;
+        Jz[0] = fxi * Jd[0];
+        Jz[1] = fxi * Jd[1];
+        Jz[2] = -fxi * (Jd[0] * u + Jd[1] * v);
+        Jz[3] = fyi * Jd[2];
+        Jz[4] = fyi * Jd[3];
+        Jz[5] = -fyi * (Jd[2] * u + Jd[3] * v);
       }
+      const double px = fx * ud + cx, py = fy * vd + cy;
       const double r[2] = {px - xy[2 * i], py - xy[2 * i + 1]};
       const double r2 = r[0] * r[0] + r[1] * r[1];
       if (!(r2 < sq_thr_px)) {
@@ -727,23 +876,10 @@ void refine_abspose_px(AbsPose* pose, const jpo_camera& cam, const double* xy, c
         continue;
       }
       cost += r2 * inv;
-      // d(pixel)/dZ by central differences: six projections per point, any camera model.
-      double Jz[6];
-      const double h = 1e-6 * std::max(1.0, std::sqrt(dot3(Z, Z)));
-      bool ok = true;
-      for (int k = 0; k < 3; ++k) {
-        double Zp[3] = {Z[0], Z[1], Z[2]}, Zm[3] = {Z[0], Z[1], Z[2]};
-        Zp[k] += h;
-        Zm[k] -= h;
-        double pxp, pyp, pxm, pym;
-        ok = ok && camera_project(cam, Zp, &pxp, &pyp) && camera_project(cam, Zm, &pxm, &pym);
-        if (!ok) break;
-        Jz[k] = (pxp - pxm) / (2.0 * h);
-        Jz[3 + k] = (pyp - pym) / (2.0 * h);
-      }
-      if (!ok) continue;
       add_abs_residual(Z, RX, r, Jz, inv, JtJ, Jtr);
     }
+    for (int a = 0; a < 6; ++a)
+      for (int b = 0; b < a; ++b) JtJ[6 * a + b] = JtJ[6 * b + a];
     return cost;
   };
   levenberg_marquardt<6>(pose, accum, apply_abs, max_iterations);

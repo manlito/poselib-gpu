@@ -29,7 +29,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(EMSCRIPTEN)
   # Native wasm exceptions, as the sibling libraries: one app links them all into one module.
-  add_compile_options(-fwasm-exceptions)
+  # SIMD128 is universally supported in modern browsers and speeds up SoA CPU scoring.
+  add_compile_options(-fwasm-exceptions -msimd128)
   add_link_options(-fwasm-exceptions)
 endif()
 
@@ -114,7 +115,8 @@ endif()
 if(NOT MSVC)
   # Fused multiply-add is left to the compiler (measured 15-25 % faster on Apple silicon). Backends
   # therefore agree on the best hypothesis except at near ties, not bit for bit; tests compare that way.
-  target_compile_options(jpo PRIVATE $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-Wall;-Wextra>)
+  # -fno-math-errno -fno-trapping-math keeps full IEEE NaN/Inf semantics while removing errno checks on sqrt.
+  target_compile_options(jpo PRIVATE $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-Wall;-Wextra;-fno-math-errno;-fno-trapping-math>)
 endif()
 
 # One kernel source for CPU, CUDA and Metal: src/kernels/kernels.inc.
@@ -145,6 +147,7 @@ if(JPO_HAVE_METAL)
     DEPENDS ${metal_parts} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_text.cmake"
     VERBATIM)
   target_sources(jpo PRIVATE src/backend/metal/metal_backend.mm "${metal_cpp}")
+  set_property(SOURCE src/backend/metal/metal_backend.mm APPEND PROPERTY OBJECT_DEPENDS "${jpo_kernels}")
   target_compile_definitions(jpo PRIVATE JPO_HAVE_METAL)
   target_compile_options(jpo PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
   # By name, not by the SDK path find_library returned: the installed package must not carry that path.
@@ -161,6 +164,7 @@ if(JPO_HAVE_WEBGPU)
     DEPENDS "${wgsl_src}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_text.cmake"
     VERBATIM)
   target_sources(jpo PRIVATE src/backend/webgpu/webgpu_backend.cpp "${wgsl_cpp}")
+  set_property(SOURCE src/backend/webgpu/webgpu_backend.cpp APPEND PROPERTY OBJECT_DEPENDS "${jpo_kernels}")
   target_compile_definitions(jpo PRIVATE JPO_HAVE_WEBGPU)
   if(EMSCRIPTEN)
     # PUBLIC: whatever links jpo into a module needs the port's JavaScript library too.

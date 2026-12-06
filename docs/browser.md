@@ -28,7 +28,7 @@ Options: `maxErrorPx`, `confidence`, `minIterations`, `maxIterations`, `refine`,
 which shows where `auto` sent the work.
 
 Serve `jpo.js`, `jpo_wasm.js` and `jpo_wasm.wasm` as static files; nothing runs on a server. The module is
-about 260 KB.
+about 280 KB and is built with WebAssembly SIMD (`-msimd128`).
 
 ## Requirements
 

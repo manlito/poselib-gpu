@@ -10,6 +10,7 @@ typedef uint jpo_u32;
 #define JPO_PTS const device float*
 #define JPO_C(x) x##f
 #define JPO_SQRT(x) sqrt(x)
+#define JPO_RSQRT(x) rsqrt(x)
 #define JPO_ABS(x) fabs(x)
 #define JPO_CBRT(x) jpo_cbrt(x)
 #define JPO_ACOS(x) acos(x)
@@ -21,4 +22,3 @@ static inline float jpo_cbrt(float x) {
   float r = pow(fabs(x), 1.0f / 3.0f);
   return x < 0.0f ? -r : r;
 }
-

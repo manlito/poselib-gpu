@@ -23,11 +23,11 @@ keypoints           matches per pair    verified matches,         tracks, triang
   register against known 3D points. A call takes every candidate pair, or every candidate image, at once.
 - **As accurate as PoseLib**: on generated test sets every estimator stays within PoseLib's own spread over
   random seeds, in double on the CPU and in float32 on the GPU.
-- **Fast on the CPU**: all threads, problems that are done drop out early. An easy pair of 2000 matches takes
-  0.85 ms on an M5 Pro, a quarter of PoseLib's time on the same machine.
+- **Fast on the CPU**: all threads, SIMD-friendly scoring, problems that are done drop out early. An easy pair
+  of 2000 matches takes 0.40 ms on an M5 Pro, nearly nine times faster than PoseLib on the same machine.
 - **The GPU where it wins**: hard problems (low inlier ratios, pairs that do not overlap) in batches. 300 pairs
-  of 2000 matches at 30 % inliers take 240 ms on Metal against 512 ms on the CPU, and 473 ms on an RTX 2070
-  against 3.6 s on its 6-core CPU. The default backend, `auto`, starts every problem on the CPU and moves only
+  of 2000 matches at 30 % inliers take 213 ms on Metal against 480 ms on the CPU, and 310 ms on an RTX 2070
+  against 2.8 s on its 6-core CPU. The default backend, `auto`, starts every problem on the CPU and moves only
   the ones still running to the GPU.
 - **Everywhere**: Linux, macOS and Windows natively, and the browser through WebAssembly and WebGPU.
 - **Six camera models**, with COLMAP's names, ids and parameter order, from `SIMPLE_PINHOLE` to
