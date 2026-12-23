@@ -32,7 +32,7 @@ struct RoundItem {
 struct RoundResult {
   double score;  // in units of the squared threshold; >= 3e38 if no hypothesis had a solution
   uint32_t iter;
-  int32_t sol;   // -1: none
+  int32_t sol;   // -1: none (otherwise which of the hypothesis's solutions, on the GPU backends)
   double model[12];
 };
 
@@ -42,7 +42,8 @@ class Backend {
  public:
   virtual ~Backend() = default;
   virtual const char* name() const = 0;
-  // The points of the whole batch: stride 4 (relative) or 5 (absolute) doubles per point.
+  // The points of the whole batch: stride 4 (relative) or 5 (absolute) doubles per point. They must stay
+  // where they are until the last round on them: a backend may keep the pointer.
   virtual void set_points(Kind kind, const double* pts, size_t n_points) = 0;
   // Hypotheses the next round of a problem should hold, when n_active problems are still running and
   // this one has drawn `iters` so far.

@@ -96,7 +96,8 @@ add_library(jpo
   src/core/auto_rule.cpp
   src/core/estimator.cpp
   src/core/geometry.cpp
-  src/backend/cpu/cpu_backend.cpp)
+  src/backend/cpu/cpu_backend.cpp
+  src/backend/cpu/hypotheses_base.cpp)
 add_library(jpo::jpo ALIAS jpo)
 target_include_directories(jpo PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                                       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -122,6 +123,23 @@ endif()
 # One kernel source for CPU, CUDA and Metal: src/kernels/kernels.inc.
 set(jpo_kernels "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/kernels.inc")
 set_property(SOURCE src/backend/cpu/cpu_backend.cpp APPEND PROPERTY OBJECT_DEPENDS "${jpo_kernels}")
+
+# x86-64: the CPU's inner loop once more for AVX2 and FMA, chosen at run time (src/backend/cpu). The
+# library itself stays at the baseline instruction set, so one wheel runs everywhere.
+if(NOT MSVC AND NOT EMSCRIPTEN)
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles("
+    #if !defined(__x86_64__)
+    #error not x86-64
+    #endif
+    int main() { return __builtin_cpu_supports(\"avx2\") && __builtin_cpu_supports(\"fma\"); }" JPO_X86_DISPATCH)
+  if(JPO_X86_DISPATCH AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+    target_sources(jpo PRIVATE src/backend/cpu/hypotheses_avx2.cpp)
+    set_source_files_properties(src/backend/cpu/hypotheses_avx2.cpp PROPERTIES COMPILE_OPTIONS
+                                "-mavx2;-mfma;-ffp-contract=fast")
+    target_compile_definitions(jpo PRIVATE JPO_HAVE_AVX2_BUILD)
+  endif()
+endif()
 
 if(JPO_HAVE_CUDA)
   target_sources(jpo PRIVATE src/backend/cuda/cuda_backend.cu)
