@@ -73,6 +73,9 @@ emcmake cmake -S . -B build/wasm -G Ninja
 cmake --build build/wasm
 ```
 
+Emscripten 7.0.0 needs Python 3.10 or newer; if it picks up an older one (Xcode's, on a Mac), set `EMSDK_PYTHON` to
+the path of a newer `python3`.
+
 `build/wasm/web` then holds the module (`jpo_wasm.js`, `jpo_wasm.wasm`), the JavaScript wrapper `jpo.js` and the
 demo and benchmark pages, ready to serve as static files. See [In the browser](browser.md).
 
@@ -91,6 +94,7 @@ jpo bench --backends cpu,metal,auto                                       # the 
 | Test | What it checks |
 |---|---|
 | `core_test` | Camera models, both solvers on exact data, both estimators on every camera model, hard cases. |
+| `cpu_lanes_test` | The SIMD CPU code (four hypotheses at once, float scores) against the scalar kernels, for each build this machine can run. |
 | `precision_test` | The float32 build of the kernels against the double build. |
 | `backend_test <gpu>` | A GPU backend against the float32 CPU build: the same best hypothesis per round, the same problems solved. |
 | `parity_test` | Each solver against PoseLib's on the same samples (built when PoseLib is fetched with `tools/fetch_reference.sh`). |

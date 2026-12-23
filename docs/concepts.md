@@ -37,8 +37,8 @@ draws the same samples, so backends can be compared hypothesis by hypothesis.
 `auto` (the default) starts every problem on the CPU. A problem that has drawn a first batch of hypotheses
 and still needs many more becomes a candidate for the GPU; the candidates move there together once they need
 enough hypotheses between them to fill the GPU. Easy problems never leave the CPU, so `auto` costs them
-nothing, and hard batches run close to the GPU alone: on an M5 Pro, 3000 pairs of 200 matches at 10 % inliers take
-1.99 s with `auto`, 1.94 s on Metal alone and 5.38 s on the CPU. The gap is widest in the browser, where the CPU has one
+nothing, and hard batches run close to the GPU alone: on an M5 Pro, 300 pairs of 200 matches at 10 % inliers take
+73 ms with `auto`, 71 ms on Metal alone and 164 ms on the CPU. The gap is widest in the browser, where the CPU has one
 thread: up to 1.5 times the GPU alone on large batches of hard resections.
 
 The three numbers of the rule (the CPU phase, the hypotheses a problem must still need, the total the
@@ -75,7 +75,8 @@ at 0 for pairs.
 
 ## Precision
 
-The CPU backend works in double and is the reference, checked against PoseLib. The GPU kernels work in
+The CPU backend solves and refines in double, ranks the hypotheses of a round in float32, and is the reference, checked
+against PoseLib. The GPU kernels work in
 float32 (Metal and WebGPU have no double): the same kernel source, compiled with `float`, is the
 specification a GPU backend must reproduce. The pose returned is always refined on the CPU in double, so
 float32 only affects which hypothesis wins a round, not the precision of the result. The

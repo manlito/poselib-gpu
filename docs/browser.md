@@ -57,7 +57,8 @@ const jpo = await Jpo.create(module, { backend: BACKEND.WEBGPU, device });
 The CPU backend has one thread here and runs about 1.35 times slower than one native thread, so WebGPU wins
 from about four problems up, easy ones included. `auto` has its own numbers in the browser for that reason (a
 32-hypothesis CPU phase), and moves batches to the GPU much sooner than natively. Measured in Chrome on an
-M5 Pro, 20 problems per set, ms:
+M5 Pro, 20 problems per set, ms, before the latest speed-up of the solvers (this version solves the same sets, but its
+times here have not been measured):
 
 | set | CPU (WebAssembly) | WebGPU |
 |---|---|---|

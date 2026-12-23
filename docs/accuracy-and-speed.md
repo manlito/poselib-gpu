@@ -7,6 +7,10 @@ and 4 px for PnP.
 
 ## Accuracy against PoseLib
 
+Measured before the latest speed-up of the solvers, and checked again after it: the double CPU build gives the same
+figures on every set, and Metal stays within its earlier range on the four sets that were repeated
+(RESULTS.md, "Four hypotheses at a time").
+
 200 problems per set, 1000 matches (300 for the sets with no true pose), 0.5 px of noise (1 px for the
 "harder" sets), five random seeds each, on an Apple M5 Pro. Success: rotation and direction of travel within
 5° of the truth for a pair, rotation within 1° for a resection; for the sets with no true pose, no pose with
@@ -36,24 +40,28 @@ seed (0.840 against 0.845); the other builds are within its spread.
 
 ## Speed
 
-Milliseconds end to end, host buffers in, poses and inlier masks out, best of three runs after a warm-up.
+Milliseconds end to end, host buffers in, poses and inlier masks out, best run after a warm-up.
 0.5 px of noise on pairs, 1 px on resections. PoseLib runs one problem per thread over all threads.
 
 ### Apple M5 Pro (18 threads), Metal
 
 | problem | per call | matches | inliers | PoseLib | CPU | Metal |
 |---|---|---|---|---|---|---|
-| pair | 1 | 2000 | 70 % | 3.59 | 0.40 | 2.61 |
-| pair | 1 | 2000 | 30 % | 40.73 | 1.99 | 5.03 |
-| pair | 300 | 200 | 70 % | 17.88 | 11.67 | 46.95 |
-| pair | 300 | 2000 | 30 % | 967.55 | 479.51 | 213.28 |
-| pair | 300 | 2000 | none | 902.45 | 469.10 | 199.71 |
-| resection | 1 | 2000 | 70 % | 2.86 | 0.37 | 1.33 |
-| resection | 300 | 2000 | 70 % | 52.22 | 10.95 | 51.22 |
-| resection | 300 | 2000 | 10 % | 1056.00 | 179.05 | 71.22 |
-| resection | 300 | 2000 | none | 1068.98 | 618.72 | 170.92 |
+| pair | 1 | 2000 | 70 % | 3.59 | 0.31 | 2.80 |
+| pair | 1 | 2000 | 30 % | 40.73 | 0.80 | 3.82 |
+| pair | 300 | 200 | 70 % | 17.88 | 5.02 | 17.43 |
+| pair | 300 | 2000 | 30 % | 967.55 | 169.32 | 85.57 |
+| pair | 300 | 2000 | none | 902.45 | 161.85 | 74.68 |
+| resection | 1 | 2000 | 70 % | 2.86 | 0.19 | 1.23 |
+| resection | 300 | 2000 | 70 % | 52.22 | 5.09 | 45.33 |
+| resection | 300 | 2000 | 10 % | 1056.00 | 98.87 | 66.17 |
+| resection | 300 | 2000 | none | 1068.98 | 318.37 | 160.31 |
+
+The PoseLib column was measured on the same machine in an earlier session.
 
 ### Intel i7-9750H (6 cores), RTX 2070 Max-Q, CUDA
+
+Measured before the latest speed-up of the solvers; this version has not been run on CUDA.
 
 | problem | per call | matches | inliers | PoseLib | CPU | CUDA |
 |---|---|---|---|---|---|---|
@@ -69,8 +77,8 @@ Milliseconds end to end, host buffers in, poses and inlier masks out, best of th
 
 The pattern is the same on both machines. Easy problems are fastest on the CPU, which stops them after a few
 hundred hypotheses, where a GPU round always computes 2048. Hard problems, and pairs that do not overlap, run
-to thousands of hypotheses: there the GPU is 2 to 3.6 times faster than the CPU on the M5 Pro and 9 to 30 times
-on the laptop. `auto` keeps the first kind on the CPU and moves the second to the GPU (see
+to thousands of hypotheses: there the GPU is 1.5 to 2.2 times faster than the CPU in the M5 Pro table and 9 to 30
+times in the laptop's older one. `auto` keeps the first kind on the CPU and moves the second to the GPU (see
 [How it works](concepts.md#the-auto-backend)).
 
 ### In the browser
@@ -81,4 +89,5 @@ benchmark</a> on your own machine.
 ## Not measured
 
 - Real captures against COLMAP's reconstructions: the incremental test uses generated scenes.
+- The current kernels on CUDA, and their speed in the browser.
 - CUDA on Windows (the CPU build is tested there), and browsers other than Chrome.
