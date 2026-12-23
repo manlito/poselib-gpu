@@ -1,6 +1,6 @@
 // The kernels in WGSL: a port of src/kernels/kernels.inc (real = f32) with fused workgroup
 // min-reduction entry points (round_rel @ 64 threads, round_abs @ 256 threads). The host reduces the
-// few block winners per item and solves the winning hypothesis once for its model.
+// few block winners per item; a winner's model comes from the invocation that found it.
 //
 // The solvers are ported from PoseLib (https://github.com/PoseLib/PoseLib), BSD-3-Clause:
 //   Copyright (c) 2020, Viktor Larsson. All rights reserved.
@@ -51,6 +51,7 @@ struct JpoBlockBest {
   h: u32,
   sol: i32,
   pad: u32,
+  model: array<f32, 12>,
 }
 
 @group(0) @binding(0) var<storage, read> pts: array<f32>;
@@ -1197,7 +1198,8 @@ fn jpo_rel_sample(off: u32, n: u32, seed: u32, problem: u32, iter: u32, b1: ptr<
 }
 
 fn jpo_rel_hypothesis(off: u32, n: u32, seed: u32, problem: u32, iter: u32, inv_sq_thr: f32, bound: f32,
-                      pre_k: u32, pre_min: u32, best_sol: ptr<function, i32>) -> f32 {
+                      pre_k: u32, pre_min: u32, best_sol: ptr<function, i32>,
+                      model: ptr<function, array<f32, 12>>) -> f32 {
   let start = jpo_hash(jpo_sample_base(seed, problem, iter & ~31u) ^ 0x5bd1e995u) % n;
   *best_sol = -1;
   var b1: array<f32, 15>;
@@ -1258,10 +1260,13 @@ fn jpo_rel_hypothesis(off: u32, n: u32, seed: u32, problem: u32, iter: u32, inv_
     if (m < 0) {
       continue;
     }
-    let sc = jpo_score_rel(jpo_motion(F, m), E, off, n, inv_sq_thr, min(best, bound), start, pre_k, pre_min);
+    let P = jpo_motion(F, m);
+    let sc = jpo_score_rel(P, E, off, n, inv_sq_thr, min(best, bound), start, pre_k, pre_min);
     if (sc < best) {
       best = sc;
       *best_sol = 4 * kept_root[s] + m;
+      *model = array<f32, 12>(P.r0.x, P.r0.y, P.r0.z, P.r1.x, P.r1.y, P.r1.z, P.r2.x, P.r2.y, P.r2.z, P.t.x, P.t.y,
+                              P.t.z);
     }
   }
   return best;
@@ -1286,7 +1291,8 @@ fn jpo_abs_sample(off: u32, n: u32, seed: u32, problem: u32, iter: u32, xs: ptr<
 }
 
 fn jpo_abs_hypothesis(off: u32, n: u32, seed: u32, problem: u32, iter: u32, inv_sq_thr: f32, bound: f32,
-                      pre_k: u32, pre_min: u32, best_sol: ptr<function, i32>) -> f32 {
+                      pre_k: u32, pre_min: u32, best_sol: ptr<function, i32>,
+                      model: ptr<function, array<f32, 12>>) -> f32 {
   let start = jpo_hash(jpo_sample_base(seed, problem, iter & ~31u) ^ 0x5bd1e995u) % n;
   var xs: array<f32, 9>;
   var Xs: array<f32, 9>;
@@ -1301,6 +1307,9 @@ fn jpo_abs_hypothesis(off: u32, n: u32, seed: u32, problem: u32, iter: u32, inv_
     if (sc < best) {
       best = sc;
       *best_sol = s;
+      for (var i = 0; i < 12; i++) {
+        (*model)[i] = P[12 * s + i];
+      }
     }
   }
   return best;
@@ -1314,11 +1323,12 @@ fn round_rel(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) w
              @builtin(local_invocation_index) lid: u32) {
   var s = -1;
   var sc = JPO_BIG;
+  var model: array<f32, 12>;
   if (wg_id.y < prm.n_items) {
     let it = items[wg_id.y];
     if (gid.x < it.count) {
       sc = jpo_rel_hypothesis(it.first * JPO_REL_STRIDE - prm.pts_base, it.n, prm.seed, it.problem, it.iter0 + gid.x,
-                              it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s);
+                              it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s, &model);
     }
   }
   wg_score[lid] = select(JPO_BIG, sc, s >= 0);
@@ -1350,6 +1360,9 @@ fn round_rel(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) w
     blocks[o].sol = wg_sol[0];
     blocks[o].pad = 0u;
   }
+  if (s >= 0 && gid.x == wg_h[0]) {
+    blocks[wg_id.y * prm.blocks_per_item + wg_id.x].model = model;
+  }
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -1357,11 +1370,12 @@ fn round_abs(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) w
              @builtin(local_invocation_index) lid: u32) {
   var s = -1;
   var sc = JPO_BIG;
+  var model: array<f32, 12>;
   if (wg_id.y < prm.n_items) {
     let it = items[wg_id.y];
     if (gid.x < it.count) {
       sc = jpo_abs_hypothesis(it.first * JPO_ABS_STRIDE - prm.pts_base, it.n, prm.seed, it.problem, it.iter0 + gid.x,
-                              it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s);
+                              it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s, &model);
     }
   }
   wg_score[lid] = select(JPO_BIG, sc, s >= 0);
@@ -1392,5 +1406,8 @@ fn round_abs(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) w
     blocks[o].h = wg_h[0];
     blocks[o].sol = wg_sol[0];
     blocks[o].pad = 0u;
+  }
+  if (s >= 0 && gid.x == wg_h[0]) {
+    blocks[wg_id.y * prm.blocks_per_item + wg_id.x].model = model;
   }
 }

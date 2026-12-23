@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "backend/backend.h"
-#include "backend/cpu/kernels_cpu.h"
 
 extern const char kJpoMetalSource[];
 
@@ -34,6 +33,7 @@ struct BlockBest {
   uint32_t h;
   int32_t sol;
   uint32_t pad;
+  float model[12];
 };
 
 // Upper bound of point evaluations (hypotheses x points) in one command buffer: keeps a dispatch well
@@ -186,15 +186,14 @@ class MetalBackend final : public Backend {
                                    (cb.error ? cb.error.localizedDescription.UTF8String : "command buffer failed"));
       }
 
-      const float* pts = static_cast<const float*>(pts_.contents);
       const BlockBest* blks = static_cast<const BlockBest*>(blocks_.contents);
-      const uint32_t seed = seed_;
-      auto finalize_item = [&](size_t i) {
+      for (size_t i = 0; i < n_items; ++i) {
         const RoundItem& it = items[i];
         const BlockBest* row = blks + i * blocks_per_item;
         float best = 3.0e38f;
         uint32_t best_h = 0;
         int32_t best_sol = -1;
+        const float* best_model = nullptr;
         for (uint32_t b = 0; b < blocks_per_item; ++b) {
           const int32_t s = row[b].sol;
           const float sc = row[b].score;
@@ -202,27 +201,16 @@ class MetalBackend final : public Backend {
             best = sc;
             best_h = row[b].h;
             best_sol = s;
+            best_model = row[b].model;
           }
         }
         out[i].score = kNoScore;
         out[i].iter = it.iter0 + best_h;
         out[i].sol = -1;
-        if (best_sol < 0) return;
-        float m[12];
-        int ok = rel ? kf::jpo_rel_model(pts, it.first * 4u, it.n, seed, it.problem, it.iter0 + best_h, best_sol, m)
-                     : kf::jpo_abs_model(pts, it.first * 5u, it.n, seed, it.problem, it.iter0 + best_h, best_sol, m);
-        if (ok) {
-          out[i].score = static_cast<double>(best);
-          out[i].sol = best_sol;
-          for (int j = 0; j < 12; ++j) out[i].model[j] = static_cast<double>(m[j]);
-        }
-      };
-      if (n_items >= 64) {
-        dispatch_apply(n_items, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-          finalize_item(i);
-        });
-      } else {
-        for (size_t i = 0; i < n_items; ++i) finalize_item(i);
+        if (best_sol < 0) continue;
+        out[i].score = static_cast<double>(best);
+        out[i].sol = best_sol;
+        for (int j = 0; j < 12; ++j) out[i].model[j] = static_cast<double>(best_model[j]);
       }
     }
   }

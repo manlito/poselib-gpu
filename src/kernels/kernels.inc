@@ -1051,7 +1051,7 @@ JPO_FN real jpo_score_abs(JPO_P const real* P, JPO_PTS pts, jpo_u32 off, jpo_u32
 
 // ---------------------------------------------------------------------------------------------------
 // One hypothesis: the sample of (seed, problem, iter), solved, each solution scored. Returns the best
-// score and writes the index of that solution (-1: none). A model is always a pose: 12 values.
+// score and writes the index of that solution (-1: none) and its model, always a pose: 12 values.
 
 JPO_FN void jpo_rel_sample(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jpo_u32 problem, jpo_u32 iter,
                            JPO_P real* b1, JPO_P real* b2) {
@@ -1083,7 +1083,8 @@ JPO_FN int jpo_rel_solution(JPO_P const real* N, JPO_P const real* xyz, JPO_P co
 // scores those. The solutions are gathered first: the threads of a SIMD group keep different ones, and
 // scoring is what they should do together.
 JPO_FN real jpo_rel_hypothesis(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jpo_u32 problem, jpo_u32 iter,
-                               real inv_sq_thr, real bound, jpo_u32 pre_k, jpo_u32 pre_min, JPO_P int* best_sol) {
+                               real inv_sq_thr, real bound, jpo_u32 pre_k, jpo_u32 pre_min, JPO_P int* best_sol,
+                               JPO_P real* model) {
   // Warp/group-uniform start offset (32-hypothesis groups) for coalesced GPU point reads.
   jpo_u32 start = jpo_hash(jpo_sample_base(seed, problem, iter & ~31U) ^ 0x5bd1e995U) % n;
   best_sol[0] = -1;
@@ -1121,31 +1122,10 @@ JPO_FN real jpo_rel_hypothesis(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed
     if (sc < best) {
       best = sc;
       best_sol[0] = 4 * kept_root[s] + m;
+      for (int i = 0; i < 12; ++i) model[i] = P[i];
     }
   }
   return best;
-}
-
-// The model of a hypothesis, solved again: 12 values. Returns 0 if the solution does not exist.
-JPO_FN int jpo_rel_model(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jpo_u32 problem, jpo_u32 iter, int sol,
-                         JPO_P real* model) {
-  real b1[15], b2[15];
-  real N[36], A[60], c[11], fz[11], svec[30];
-  int cell[10], passed[17];
-  jpo_rel_sample(pts, off, n, seed, problem, iter, b1, b2);
-  if (sol < 0 || jpo_5pt_setup(b1, b2, N, A, c) == 0) return 0;
-  if (jpo_sturm_sequence(c, fz, svec) == 0) return 0;
-  int n_roots = jpo_root_cells(svec, cell, passed);
-  int k = sol / 4;
-  if (k >= n_roots) return 0;
-  real z, xyz[3], E[9], W[9], V[9];
-  if (jpo_root(fz, svec, k, cell[k], passed[cell[k]], passed[cell[k] + 1], &z) == 0) return 0;
-  if (jpo_5pt_xy(A, z, xyz) == 0) return 0;
-  jpo_5pt_polish(A, xyz);
-  if (jpo_5pt_essential(N, xyz, E) == 0) return 0;
-  jpo_essential_frames(E, W, V);
-  jpo_motion(W, V, sol - 4 * k, model);
-  return 1;
 }
 
 JPO_FN void jpo_abs_sample(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jpo_u32 problem, jpo_u32 iter,
@@ -1166,7 +1146,8 @@ JPO_FN void jpo_abs_sample(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jp
 }
 
 JPO_FN real jpo_abs_hypothesis(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jpo_u32 problem, jpo_u32 iter,
-                               real inv_sq_thr, real bound, jpo_u32 pre_k, jpo_u32 pre_min, JPO_P int* best_sol) {
+                               real inv_sq_thr, real bound, jpo_u32 pre_k, jpo_u32 pre_min, JPO_P int* best_sol,
+                               JPO_P real* model) {
   jpo_u32 start = jpo_hash(jpo_sample_base(seed, problem, iter & ~31U) ^ 0x5bd1e995U) % n;
   real xs[9], Xs[9];
   real P[12 * JPO_MAX_P];
@@ -1181,18 +1162,8 @@ JPO_FN real jpo_abs_hypothesis(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed
     if (sc < best) {
       best = sc;
       best_sol[0] = s;
+      for (int i = 0; i < 12; ++i) model[i] = Ps[i];
     }
   }
   return best;
-}
-
-JPO_FN int jpo_abs_model(JPO_PTS pts, jpo_u32 off, jpo_u32 n, jpo_u32 seed, jpo_u32 problem, jpo_u32 iter, int sol,
-                         JPO_P real* model) {
-  real xs[9], Xs[9];
-  real P[12 * JPO_MAX_P];
-  jpo_abs_sample(pts, off, n, seed, problem, iter, xs, Xs);
-  int ns = jpo_p3p(xs, Xs, P);
-  if (sol < 0 || sol >= ns) return 0;
-  for (int i = 0; i < 12; ++i) model[i] = P[12 * sol + i];
-  return 1;
 }

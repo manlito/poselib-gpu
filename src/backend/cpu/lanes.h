@@ -270,7 +270,7 @@ JPO_INLINE F64 vsqrt(F64 a) {
 #endif
 }
 
-// One bit per lane.
+// One bit per lane: its sign, so any negative number counts as set.
 JPO_INLINE int bits(M64 m) {
 #if defined(JPO_VECTOR_TYPES) && defined(__AVX__)
   return _mm256_movemask_pd((__m256d)m);
@@ -282,10 +282,12 @@ JPO_INLINE int bits(M64 m) {
   static const int64_t w[4] = {1, 2, 4, 8};
   int64x2_t h[2];
   std::memcpy(h, &m, sizeof(m));
-  return (int)vaddvq_s64(vorrq_s64(vandq_s64(h[0], vld1q_s64(w)), vandq_s64(h[1], vld1q_s64(w + 2))));
+  h[0] = vandq_s64(vshrq_n_s64(h[0], 63), vld1q_s64(w));
+  h[1] = vandq_s64(vshrq_n_s64(h[1], 63), vld1q_s64(w + 2));
+  return static_cast<int>(vaddvq_s64(vorrq_s64(h[0], h[1])));
 #else
   int r = 0;
-  for (int i = 0; i < kLanes; ++i) r |= m[i] ? 1 << i : 0;
+  for (int i = 0; i < kLanes; ++i) r |= m[i] < 0 ? 1 << i : 0;
   return r;
 #endif
 }

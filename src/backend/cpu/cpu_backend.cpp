@@ -171,23 +171,19 @@ class CpuFloatBackend final : public CpuRounds {
     const bool rel = kind_ == Kind::Relative;
     const uint32_t off = it.first * static_cast<uint32_t>(kind_stride(kind_));
     const float inv = static_cast<float>(it.inv_sq_thr);
-    int best_sol = -1;
     for (uint32_t h = iter0; h < iter0 + count; ++h) {
       const float bound = static_cast<float>(std::min(best->score, it.bound));
       int sol = -1;
+      float m[12];
       const float sc = (rel ? kf::jpo_rel_hypothesis : kf::jpo_abs_hypothesis)(
-          pts_.data(), off, it.n, seed_, it.problem, h, inv, bound, it.pre_k, it.pre_min, &sol);
+          pts_.data(), off, it.n, seed_, it.problem, h, inv, bound, it.pre_k, it.pre_min, &sol, m);
       if (sol >= 0 && sc < best->score) {
         best->score = sc;
         best->iter = h;
-        best_sol = sol;
+        best->found = true;
+        for (int k = 0; k < 12; ++k) best->model[k] = m[k];
       }
     }
-    if (best_sol < 0) return;
-    float m[12];
-    best->found = (rel ? kf::jpo_rel_model : kf::jpo_abs_model)(pts_.data(), off, it.n, seed_, it.problem, best->iter,
-                                                               best_sol, m) != 0;
-    for (int k = 0; k < 12; ++k) best->model[k] = m[k];
   }
 
   uint32_t seed_;
