@@ -97,7 +97,8 @@ add_library(jpo
   src/core/estimator.cpp
   src/core/geometry.cpp
   src/backend/cpu/cpu_backend.cpp
-  src/backend/cpu/hypotheses_base.cpp)
+  src/backend/cpu/hypotheses_base.cpp
+  src/backend/cpu/point_loops_base.cpp)
 add_library(jpo::jpo ALIAS jpo)
 target_include_directories(jpo PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                                       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -124,7 +125,14 @@ endif()
 set(jpo_kernels "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/kernels.inc")
 set_property(SOURCE src/backend/cpu/cpu_backend.cpp APPEND PROPERTY OBJECT_DEPENDS "${jpo_kernels}")
 
-# x86-64: the CPU's inner loop once more for AVX2 and FMA, chosen at run time (src/backend/cpu). The
+# Fused multiply-adds across the lane operators, which Clang does not form by itself (on arm64 they are in
+# the baseline; elsewhere this changes nothing).
+if(NOT MSVC)
+  set_source_files_properties(src/backend/cpu/hypotheses_base.cpp src/backend/cpu/point_loops_base.cpp PROPERTIES
+                              COMPILE_OPTIONS "-ffp-contract=fast")
+endif()
+
+# x86-64: the CPU's inner loops once more for AVX2 and FMA, chosen at run time (src/backend/cpu). The
 # library itself stays at the baseline instruction set, so one wheel runs everywhere.
 if(NOT MSVC AND NOT EMSCRIPTEN)
   include(CheckCXXSourceCompiles)
@@ -134,9 +142,9 @@ if(NOT MSVC AND NOT EMSCRIPTEN)
     #endif
     int main() { return __builtin_cpu_supports(\"avx2\") && __builtin_cpu_supports(\"fma\"); }" JPO_X86_DISPATCH)
   if(JPO_X86_DISPATCH AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
-    target_sources(jpo PRIVATE src/backend/cpu/hypotheses_avx2.cpp)
-    set_source_files_properties(src/backend/cpu/hypotheses_avx2.cpp PROPERTIES COMPILE_OPTIONS
-                                "-mavx2;-mfma;-ffp-contract=fast")
+    set(jpo_avx2_sources src/backend/cpu/hypotheses_avx2.cpp src/backend/cpu/point_loops_avx2.cpp)
+    target_sources(jpo PRIVATE ${jpo_avx2_sources})
+    set_source_files_properties(${jpo_avx2_sources} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=fast")
     target_compile_definitions(jpo PRIVATE JPO_HAVE_AVX2_BUILD)
   endif()
 endif()
@@ -331,6 +339,14 @@ if(JPO_BUILD_TESTS AND NOT EMSCRIPTEN)
   target_include_directories(precision_test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(precision_test PRIVATE jpo)
   add_test(NAME precision COMMAND precision_test)
+
+  add_executable(cpu_lanes_test tests/cpu_lanes_test.cpp)
+  target_include_directories(cpu_lanes_test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(cpu_lanes_test PRIVATE jpo)
+  if(jpo_avx2_sources)
+    target_compile_definitions(cpu_lanes_test PRIVATE JPO_HAVE_AVX2_BUILD)
+  endif()
+  add_test(NAME cpu_lanes COMMAND cpu_lanes_test)
   if(JPO_HAVE_REFERENCE)
     # Each solver against PoseLib's on the same samples.
     add_executable(parity_test tests/parity_test.cpp)

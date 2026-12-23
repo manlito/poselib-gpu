@@ -25,18 +25,6 @@ JPO_INLINE void cross3(const F64* a, const F64* b, F64* c) {
   c[2] = a[0] * b[1] - a[1] * b[0];
 }
 
-// f(I) for I in [A, B) with I a compile-time constant: the loops of the solvers are short and nested, and
-// left to the compiler many of them stay loops, at several times the cost.
-template <int A, int B, class Fn>
-JPO_INLINE void unroll(Fn&& f) {
-  if constexpr (A < B) {
-    f(std::integral_constant<int, A>());
-    unroll<A + 1, B>(f);
-  }
-}
-#define JPO_EACH(i, A, B) unroll<(A), (B)>([&](auto i) JPO_LAMBDA_INLINE {
-#define JPO_END })
-
 // Index of the lowest set bit of a lane set (not 0).
 JPO_INLINE int lowest(int m) {
   static const signed char at[16] = {0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0};

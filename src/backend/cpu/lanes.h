@@ -1,12 +1,14 @@
 // Fixed-width vectors for the CPU kernels: 4 doubles (F64) and 8 floats (F32), one AVX register or a
 // pair of SSE, NEON or WebAssembly ones. GCC and Clang vector types where the compiler has them, plain
 // arrays elsewhere (MSVC). The pair is spelled out: left to split a 32-byte vector type itself, GCC
-// compares and selects lane by lane. Everything here has internal linkage: hypotheses.inc is compiled once per
+// compares and selects lane by lane. Everything here has internal linkage: the .inc files are compiled once per
 // instruction set and no inline function of one build may be linked into another.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(JPO_PLAIN_LANES)
 #define JPO_VECTOR_TYPES 1
@@ -24,10 +26,12 @@
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define JPO_INLINE static __forceinline
+#define JPO_INLINE_MEMBER __forceinline
 #define JPO_LAMBDA_INLINE
 #else
 #define JPO_LAMBDA_INLINE __attribute__((always_inline))
 #define JPO_INLINE static inline __attribute__((always_inline))
+#define JPO_INLINE_MEMBER inline __attribute__((always_inline))
 #endif
 
 namespace jpo {
@@ -210,6 +214,39 @@ JPO_INLINE F32 loadf(const float* p) {
   return r;
 }
 
+JPO_INLINE F64 load(const double* p) {
+  F64 r;
+  std::memcpy(&r, p, sizeof(r));
+  return r;
+}
+
+// Column c of four rows of `stride` doubles.
+JPO_INLINE F64 column(const double* p, int stride, int c) {
+#if defined(JPO_VECTOR_PAIRS)
+  return {D2{p[c], p[stride + c]}, D2{p[2 * stride + c], p[3 * stride + c]}};
+#else
+  return F64{p[c], p[stride + c], p[2 * stride + c], p[3 * stride + c]};
+#endif
+}
+
+// The first four columns of four rows.
+JPO_INLINE void columns4(const double* p, int stride, F64 out[4]) {
+#if defined(JPO_VECTOR_TYPES) && defined(__AVX__)
+  const __m256d a = _mm256_loadu_pd(p), b = _mm256_loadu_pd(p + stride), c = _mm256_loadu_pd(p + 2 * stride),
+                d = _mm256_loadu_pd(p + 3 * stride);
+  const __m256d ab0 = _mm256_unpacklo_pd(a, b), ab1 = _mm256_unpackhi_pd(a, b), cd0 = _mm256_unpacklo_pd(c, d),
+                cd1 = _mm256_unpackhi_pd(c, d);
+  out[0] = (F64)_mm256_permute2f128_pd(ab0, cd0, 0x20);
+  out[1] = (F64)_mm256_permute2f128_pd(ab1, cd1, 0x20);
+  out[2] = (F64)_mm256_permute2f128_pd(ab0, cd0, 0x31);
+  out[3] = (F64)_mm256_permute2f128_pd(ab1, cd1, 0x31);
+#else
+  for (int c = 0; c < 4; ++c) out[c] = column(p, stride, c);
+#endif
+}
+
+JPO_INLINE double sum(F64 a) { return (a[0] + a[2]) + (a[1] + a[3]); }
+
 JPO_INLINE F64 vsqrt(F64 a) {
 #if defined(JPO_VECTOR_TYPES) && defined(__AVX__)
   return (F64)_mm256_sqrt_pd((__m256d)a);
@@ -241,6 +278,11 @@ JPO_INLINE int bits(M64 m) {
   __m128d h[2];
   std::memcpy(h, &m, sizeof(m));
   return _mm_movemask_pd(h[0]) | (_mm_movemask_pd(h[1]) << 2);
+#elif defined(JPO_VECTOR_TYPES) && defined(__aarch64__) && defined(__ARM_NEON)
+  static const int64_t w[4] = {1, 2, 4, 8};
+  int64x2_t h[2];
+  std::memcpy(h, &m, sizeof(m));
+  return (int)vaddvq_s64(vorrq_s64(vandq_s64(h[0], vld1q_s64(w)), vandq_s64(h[1], vld1q_s64(w + 2))));
 #else
   int r = 0;
   for (int i = 0; i < kLanes; ++i) r |= m[i] ? 1 << i : 0;
@@ -304,6 +346,18 @@ JPO_INLINE int count(M32 m) {
   return s;
 #endif
 }
+
+// f(I) for I in [A, B) with I a compile-time constant: the loops of the solvers are short and nested, and
+// left to the compiler many of them stay loops, at several times the cost.
+template <int A, int B, class Fn>
+JPO_INLINE void unroll(Fn&& f) {
+  if constexpr (A < B) {
+    f(std::integral_constant<int, A>());
+    unroll<A + 1, B>(f);
+  }
+}
+#define JPO_EACH(i, A, B) unroll<(A), (B)>([&](auto i) JPO_LAMBDA_INLINE {
+#define JPO_END })
 
 }  // namespace
 }  // namespace jpo

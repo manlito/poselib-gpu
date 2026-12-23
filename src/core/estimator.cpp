@@ -89,113 +89,20 @@ void early_rejection(uint32_t n, size_t best_inliers, double f_floor, uint32_t* 
   *pre_min = static_cast<uint32_t>(m);
 }
 
-// Combined score + near-point gather in one pass (avoids computing E, Sampson, and cheirality twice).
-double score_and_near_rel(const Pose& pose, const double* pts, size_t n, double sq_thr, size_t* n_inliers,
-                          std::vector<double>* near) {
-  near->clear();
-  double E[9];
-  essential_from_pose(pose, E);
-  double score = 0.0;
-  size_t count = 0;
-  const double inv = 1.0 / sq_thr;
-  const double near_thr = 5.0 * sq_thr;
-  for (size_t i = 0; i < n; ++i) {
-    const double* p = pts + 4 * i;
-    const double a0 = E[0] * p[0] + E[1] * p[1] + E[2];
-    const double a1 = E[3] * p[0] + E[4] * p[1] + E[5];
-    const double a2 = E[6] * p[0] + E[7] * p[1] + E[8];
-    const double b0 = E[0] * p[2] + E[3] * p[3] + E[6];
-    const double b1 = E[1] * p[2] + E[4] * p[3] + E[7];
-    const double C = p[2] * a0 + p[3] * a1 + a2;
-    const double den = a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1;
-    const double c2 = C * C;
-    if (!(c2 < near_thr * den)) {
-      score += 1.0;
-      continue;
-    }
-    const double i1 = 1.0 / std::sqrt(p[0] * p[0] + p[1] * p[1] + 1.0);
-    const double i2 = 1.0 / std::sqrt(p[2] * p[2] + p[3] * p[3] + 1.0);
-    const double v1[3] = {p[0] * i1, p[1] * i1, i1}, v2[3] = {p[2] * i2, p[3] * i2, i2};
-    if (!check_cheirality(pose, v1, v2)) {
-      score += 1.0;
-      continue;
-    }
-    near->insert(near->end(), p, p + 4);
-    if (c2 < sq_thr * den) {
-      score += (c2 / den) * inv;
-      count += 1;
-    } else {
-      score += 1.0;
-    }
-  }
-  *n_inliers = count;
-  return score;
-}
+const double kNear = 5.0;  // points within this many squared thresholds take part in a refinement
 
-double score_and_near_abs(const Pose& pose, const double* pts, size_t n, double sq_thr, size_t* n_inliers,
-                          std::vector<double>* near) {
-  near->clear();
-  double score = 0.0;
-  size_t count = 0;
-  const double near_thr = 5.0 * sq_thr;
-  for (size_t i = 0; i < n; ++i) {
-    const double* p = pts + 5 * i;
-    const double* X = p + 2;
-    const double z = pose.R[6] * X[0] + pose.R[7] * X[1] + pose.R[8] * X[2] + pose.t[2];
-    if (!(z > 0.0)) {
-      score += 1.0;
-      continue;
-    }
-    const double d0 = (pose.R[0] * X[0] + pose.R[1] * X[1] + pose.R[2] * X[2] + pose.t[0]) - z * p[0];
-    const double d1 = (pose.R[3] * X[0] + pose.R[4] * X[1] + pose.R[5] * X[2] + pose.t[1]) - z * p[1];
-    const double num = d0 * d0 + d1 * d1;
-    const double z2 = z * z;
-    if (!(num < near_thr * z2)) {
-      score += 1.0;
-      continue;
-    }
-    near->insert(near->end(), p, p + 5);
-    const double den = sq_thr * z2;
-    if (num < den) {
-      score += num / den;
-      count += 1;
-    } else {
-      score += 1.0;
-    }
-  }
-  *n_inliers = count;
-  return score;
-}
-
-void near_points_rel(const Pose& pose, const double* pts, size_t n, double sq_thr, std::vector<double>* out) {
-  out->clear();
-  double E[9];
-  essential_from_pose(pose, E);
-  const double near_thr = 5.0 * sq_thr;
-  for (size_t i = 0; i < n; ++i) {
-    const double* p = pts + 4 * i;
-    const double a0 = E[0] * p[0] + E[1] * p[1] + E[2];
-    const double a1 = E[3] * p[0] + E[4] * p[1] + E[5];
-    const double a2 = E[6] * p[0] + E[7] * p[1] + E[8];
-    const double b0 = E[0] * p[2] + E[3] * p[3] + E[6];
-    const double b1 = E[1] * p[2] + E[4] * p[3] + E[7];
-    const double C = p[2] * a0 + p[3] * a1 + a2;
-    if (!(C * C < near_thr * (a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1))) continue;
-    const double i1 = 1.0 / std::sqrt(p[0] * p[0] + p[1] * p[1] + 1.0);
-    const double i2 = 1.0 / std::sqrt(p[2] * p[2] + p[3] * p[3] + 1.0);
-    const double v1[3] = {p[0] * i1, p[1] * i1, i1}, v2[3] = {p[2] * i2, p[3] * i2, i2};
-    if (!check_cheirality(pose, v1, v2)) continue;
-    out->insert(out->end(), p, p + 4);
-  }
-}
-
+// Buffers of one thread; they only grow.
 struct Scratch {
-  std::vector<double> near;
-  std::vector<double> nxy;
-  std::vector<double> nxyz;
+  std::vector<double> near_a;
+  std::vector<double> near_b;
   std::vector<uint8_t> mask_a;
   std::vector<uint8_t> mask_b;
 };
+template <class T>
+T* room(std::vector<T>& v, size_t n) {
+  if (v.size() < n) v.resize(n);
+  return v.data();
+}
 Scratch& scratch() {
   static thread_local Scratch s;
   return s;
@@ -212,23 +119,24 @@ void consider_relative(State& st, const double* pts, const double* model) {
   double q[4];
   rotmat_to_quat(cand.R, q);  // a float model is only nearly a rotation
   quat_to_rotmat(q, cand.R);
-  std::vector<double>& near = scratch().near;
-  size_t ci = 0;
-  const double cs = score_and_near_rel(cand, p, st.n, st.sq_thr, &ci, &near);
-  st.minimal_inliers = ci;
+  ScoreOutput out;
+  out.near = room(scratch().near_a, 4 * static_cast<size_t>(st.n));
+  out.near_sq_thr = kNear * st.sq_thr;
+  const double cs = score_relpose(cand, p, st.n, st.sq_thr, &out);
+  st.minimal_inliers = out.n_inliers;
   if (cs < st.best_score) {
     st.best_score = cs;
-    st.best_inliers = ci;
+    st.best_inliers = out.n_inliers;
     st.best = cand;
     st.has_model = true;
   }
-  if (near.size() / 4 > 5) {
-    refine_relpose(&cand, near.data(), near.size() / 4, st.sq_thr, kLoIterations);
-    size_t inl = 0;
-    const double s = score_relpose(cand, p, st.n, st.sq_thr, &inl, nullptr);
+  if (out.n_near > 5) {
+    refine_relpose(&cand, out.near, out.n_near, st.sq_thr, kLoIterations);
+    ScoreOutput refined;
+    const double s = score_relpose(cand, p, st.n, st.sq_thr, &refined);
     if (s < st.best_score) {
       st.best_score = s;
-      st.best_inliers = inl;
+      st.best_inliers = refined.n_inliers;
       st.best = cand;
       st.has_model = true;
     }
@@ -245,22 +153,24 @@ void consider_absolute(State& st, const double* pts, const double* model) {
   double q[4];
   rotmat_to_quat(cand.R, q);  // a float model is only nearly a rotation
   quat_to_rotmat(q, cand.R);
-  std::vector<double>& near = scratch().near;
-  size_t inl = 0;
-  double s = score_and_near_abs(cand, p, st.n, st.sq_thr, &inl, &near);
-  st.minimal_inliers = inl;
+  ScoreOutput out;
+  out.near = room(scratch().near_a, 5 * static_cast<size_t>(st.n));
+  out.near_sq_thr = kNear * st.sq_thr;
+  double s = score_abspose(cand, p, st.n, st.sq_thr, &out);
+  st.minimal_inliers = out.n_inliers;
   if (s < st.best_score) {
     st.best_score = s;
-    st.best_inliers = inl;
+    st.best_inliers = out.n_inliers;
     st.best = cand;
     st.has_model = true;
   }
-  if (near.size() / 5 > 3) {
-    refine_abspose(&cand, near.data(), near.size() / 5, st.sq_thr, kLoIterations);
-    s = score_abspose(cand, p, st.n, st.sq_thr, &inl, nullptr);
+  if (out.n_near > 3) {
+    refine_abspose(&cand, out.near, out.n_near, st.sq_thr, kLoIterations);
+    ScoreOutput refined;
+    s = score_abspose(cand, p, st.n, st.sq_thr, &refined);
     if (s < st.best_score) {
       st.best_score = s;
-      st.best_inliers = inl;
+      st.best_inliers = refined.n_inliers;
       st.best = cand;
       st.has_model = true;
     }
@@ -448,31 +358,29 @@ void estimate_relative(const Route& route, ThreadPool* pool, const jpo_pairs& pa
     }
     const double* p = pts_data + 4 * static_cast<size_t>(st.first);
     Scratch& sc = scratch();
-    uint8_t* m = mask;
-    if (!m) {
-      sc.mask_a.resize(st.n);
-      m = sc.mask_a.data();
-    }
+    uint8_t* m = mask ? mask : room(sc.mask_a, st.n);
     Pose pose = st.best;
-    double score = st.best_score;
-    size_t n_inl = st.best_inliers;
-    bool mask_ready = false;
+    ScoreOutput out;
+    out.inliers = m;
     if (opt.refine) {
-      near_points_rel(pose, p, st.n, st.sq_thr, &sc.near);
-      if (sc.near.size() / 4 > 5) {
-        Pose cand = pose;
-        refine_relpose(&cand, sc.near.data(), sc.near.size() / 4, st.sq_thr, kFinalIterations);
-        size_t inl = 0;
-        const double s = score_relpose(cand, p, st.n, st.sq_thr, &inl, m);
-        if (s <= score) {
-          pose = cand;
-          score = s;
-          n_inl = inl;
-          mask_ready = true;
-        }
+      out.near = room(sc.near_a, 4 * static_cast<size_t>(st.n));
+      out.near_sq_thr = kNear * st.sq_thr;
+    }
+    double score = score_relpose(pose, p, st.n, st.sq_thr, &out);
+    size_t n_inl = out.n_inliers;
+    if (opt.refine && out.n_near > 5) {
+      Pose cand = pose;
+      refine_relpose(&cand, out.near, out.n_near, st.sq_thr, kFinalIterations);
+      ScoreOutput refined;
+      refined.inliers = room(sc.mask_b, st.n);
+      const double s = score_relpose(cand, p, st.n, st.sq_thr, &refined);
+      if (s <= score) {
+        pose = cand;
+        score = s;
+        n_inl = refined.n_inliers;
+        std::copy(refined.inliers, refined.inliers + st.n, m);
       }
     }
-    if (!mask_ready) score = score_relpose(pose, p, st.n, st.sq_thr, &n_inl, m);
     rotmat_to_quat(pose.R, r->pose);
     for (int k = 0; k < 3; ++k) r->pose[4 + k] = pose.t[k];
     r->score = score * opt.max_error_px * opt.max_error_px;
@@ -555,53 +463,31 @@ void estimate_absolute(const Route& route, ThreadPool* pool, const jpo_resection
     const double* c = &centre[3 * i];
     for (int d = 0; d < 3; ++d)
       pose.t[d] = pose.t[d] / scale[i] - (pose.R[3 * d] * c[0] + pose.R[3 * d + 1] * c[1] + pose.R[3 * d + 2] * c[2]);
-    const jpo_camera& cam = res.cameras[res.camera[i]];
+    const ImageModel cam = image_model(res.cameras[res.camera[i]]);
     const double* xy = res.xy + 2 * static_cast<size_t>(st.first);
     const double* xyz = res.xyz + 3 * static_cast<size_t>(st.first);
     const double sq_px = opt.max_error_px * opt.max_error_px;
     Scratch& sc = scratch();
-    sc.nxy.clear();
-    sc.nxyz.clear();
-    size_t n_inl = 0;
-    double score = 0.0;
-    const double inv_sq_px = 1.0 / sq_px;
-    const double near_px = 5.0 * sq_px;
-    // Single pass: score pose in pixels, write mask, and gather near points for final refinement.
-    for (uint32_t k = 0; k < st.n; ++k) {
-      double Z[3], px, py;
-      for (int d = 0; d < 3; ++d)
-        Z[d] = pose.R[3 * d] * xyz[3 * k] + pose.R[3 * d + 1] * xyz[3 * k + 1] + pose.R[3 * d + 2] * xyz[3 * k + 2] +
-               pose.t[d];
-      bool in = false;
-      double r2 = 0.0;
-      if (camera_project(cam, Z, &px, &py)) {
-        const double d0 = px - xy[2 * k], d1 = py - xy[2 * k + 1];
-        r2 = d0 * d0 + d1 * d1;
-        in = r2 < sq_px;
-        if (opt.refine && r2 < near_px) {
-          sc.nxy.insert(sc.nxy.end(), xy + 2 * k, xy + 2 * k + 2);
-          sc.nxyz.insert(sc.nxyz.end(), xyz + 3 * k, xyz + 3 * k + 3);
-        }
-      }
-      score += in ? r2 * inv_sq_px : 1.0;
-      n_inl += in ? 1 : 0;
-      if (mask) mask[k] = in ? 1 : 0;
+    ScoreOutput out;
+    out.inliers = mask;
+    if (opt.refine) {
+      out.near = room(sc.near_a, 2 * static_cast<size_t>(st.n));
+      out.near_xyz = room(sc.near_b, 3 * static_cast<size_t>(st.n));
+      out.near_sq_thr = kNear * sq_px;
     }
-    if (opt.refine && n_inl > 3 && sc.nxy.size() / 2 > 3) {
+    double score = score_abspose_px(pose, cam, xy, xyz, st.n, sq_px, &out);
+    size_t n_inl = out.n_inliers;
+    if (opt.refine && n_inl > 3 && out.n_near > 3) {
       Pose cand = pose;
-      refine_abspose_px(&cand, cam, sc.nxy.data(), sc.nxyz.data(), sc.nxy.size() / 2, sq_px, kFinalIterations);
-      size_t inl = 0;
-      uint8_t* cand_mask = nullptr;
-      if (mask) {
-        sc.mask_b.resize(st.n);
-        cand_mask = sc.mask_b.data();
-      }
-      const double s = score_abspose_px(cand, cam, xy, xyz, st.n, sq_px, &inl, cand_mask);
+      refine_abspose_px(&cand, cam, out.near, out.near_xyz, out.n_near, sq_px, kFinalIterations);
+      ScoreOutput refined;
+      if (mask) refined.inliers = room(sc.mask_b, st.n);
+      const double s = score_abspose_px(cand, cam, xy, xyz, st.n, sq_px, &refined);
       if (s <= score) {
         pose = cand;
         score = s;
-        n_inl = inl;
-        if (mask) std::copy(cand_mask, cand_mask + st.n, mask);
+        n_inl = refined.n_inliers;
+        if (mask) std::copy(refined.inliers, refined.inliers + st.n, mask);
       }
     }
     rotmat_to_quat(pose.R, r->pose);
