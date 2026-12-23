@@ -186,7 +186,7 @@ that waste on easy problems, and wins outright on problems the CPU cannot stop e
 include/jpo/jpo.h        C API (the only public header)
 src/core/                problems, options, sampler, stopping rule, host-side refinement, cameras
 src/kernels/             solvers and residuals, one source for CPU, CUDA and Metal
-src/backend/cpu/         reference; double or float; threads natively, one thread in WebAssembly
+src/backend/cpu/         reference; SIMD lanes (hypotheses.*, point_loops.*); threads natively, one in WebAssembly
 src/backend/metal/       prelude + Objective-C++ glue, shaders compiled at jpo_create
 src/backend/cuda/        prelude + glue
 src/backend/webgpu/      kernels.wgsl + C++ glue (Dawn native / Emscripten)
@@ -465,8 +465,9 @@ to `max_iterations` (10,000) and made up nearly all the time of a round.
 - **Iterations, not rounds, in the options and results.** They mean what they mean in PoseLib on every backend.
 - **Hypotheses are scored as poses with a cheirality test**, not as essential matrices (PoseLib's
   behaviour). Scoring E alone lost planar scenes.
-- **Two Gauss-Newton steps polish each 5-point solution** on the eliminated constraints; without them the
-  solver was less exact than PoseLib's, in float visibly so.
+- **Gauss-Newton polishes each 5-point solution** on the eliminated constraints; without it the solver was less
+  exact than PoseLib's, in float visibly so. It was two steps on every solution; it is now one step, on the
+  solutions that have the five sample points in front of both cameras.
 - **Early rejection and a score bound** in the round (M3), which is where most of the GPU's margin came from.
 - **The local optimization refines on points near the model that pass the cheirality test**, as PoseLib's
   `get_inliers`. Without the test, outliers behind a camera near their epipolar line were refined on and
@@ -497,7 +498,26 @@ to `max_iterations` (10,000) and made up nearly all the time of a round.
     backends, CUDA pinned host staging on a dedicated stream, and WebGPU `const` lookup tables, cached bind
     groups, and removal of per-round error scopes.
 
+- **Four hypotheses at a time** (RESULTS.md, "Four hypotheses at a time"), which replaces parts of the pass above:
+  - 5-point solver (`kernels.inc`, `kernels.wgsl`): the real roots come from Sturm sign changes on 16 cells uniform
+    in atan(z), roots outside [-1, 1] as 1/z on the reversed polynomial, each root found by its number with a
+    safeguarded Halley iteration. There is no stack, and every member of a SIMD group runs the same loops. Only
+    solutions in front of both cameras are polished and scored.
+  - CPU (`hypotheses.*`, `point_loops.*`, `lanes.h`): the solvers run on 4 double lanes, scores on 8 float lanes,
+    refinement on 4 double lanes. On x86 a baseline and an AVX2 + FMA build are compiled and one is picked at run
+    time; compilers without vector extensions get plain arrays.
+  - A GPU round returns the winner's model from the thread that found it. Solving it again on the CPU could miss
+    the root, and the round then lost its best model.
+  - WebGPU: arrays declared in a loop are reset explicitly. Dawn's SPIR-V did not reset them, so relative pose was
+    wrong on Vulkan drivers.
+
 ### Not done, or not verified
+
+- **The current kernels on CUDA**: `cuda_backend.cu` was edited with the others but neither compiled nor run. Its
+  `auto` numbers date from the slower CPU backend, so single hard problems may move to the GPU too early. The
+  browser's `auto` numbers have the same age; the module builds and solves its sets there, but was not timed.
+- **The SIMD CPU code with MSVC** (the plain-array path was tested with GCC and Clang only).
+- Resections on the GPU are about as fast as before the four-at-a-time pass.
 
 - Real images, real matches and the comparison with COLMAP (M0, M2): nothing to run them on here.
 - `relpose_planar` is still under PoseLib's seed spread (M1): AUC@5 0.803 against 0.817, success rate
@@ -517,7 +537,7 @@ to `max_iterations` (10,000) and made up nearly all the time of a round.
   an easy problem needs about 256.
 - On Metal, easy batches of 4 to 8 are up to 0.26 ms slower under the 128 / 512 rule (the phase cuts
   problems that may still need 640 iterations), and 32 resections of 200 points at 30 % stay on the CPU,
-  2.2 times behind Metal alone: a lower total would move them but slows small pair batches, so the total
+  1.8 times behind Metal alone: a lower total would move them but slows small pair batches, so the total
   would have to depend on the kind of problem.
 
 ## Development machines

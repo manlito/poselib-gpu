@@ -1,27 +1,30 @@
 // The kernels in WGSL: a port of src/kernels/kernels.inc (real = f32) with fused workgroup
 // min-reduction entry points (round_rel @ 64 threads, round_abs @ 256 threads). The host reduces the
-// few block winners per item and solves the winning hypothesis once for its model.
+// few block winners per item; a winner's model comes from the invocation that found it.
 //
 // The solvers are ported from PoseLib (https://github.com/PoseLib/PoseLib), BSD-3-Clause:
 //   Copyright (c) 2020, Viktor Larsson. All rights reserved.
 //   relpose_5pt (Nister's five-point method), p3p (Ding et al., authors Yaqing Ding and Mark Shachkov),
 //   the Sturm bracketing of misc/sturm.h and the cubic of misc/univariate.cc.
 // See LICENSE.PoseLib for the full notice.
+//
+// Arrays declared in a loop and expected to start at zero say so (`= array<...>()`): the declaration alone
+// should reset them on every pass, but on Vulkan (Dawn's SPIR-V) they keep the values of the last one.
 
 const JPO_TOL: f32 = 1.0e-6;
-const JPO_STURM_DEPTH: i32 = 36;
-const JPO_STURM_STACK: i32 = 12;
+const JPO_CELL_DEPTH: i32 = 16;
 
-const JPO_MAX_E: i32 = 10;
 const JPO_MAX_P: i32 = 4;
 const JPO_REL_STRIDE: u32 = 4u;
 const JPO_ABS_STRIDE: u32 = 5u;
 const JPO_BIG: f32 = 3.0e38;
-const JPO_POLISH_STEPS: i32 = 2;
+const JPO_POLISH_STEPS: i32 = 1;
 
-const JPO_M2 = array<i32, 16>(0, 1, 2, 3, 1, 4, 5, 6, 2, 5, 7, 8, 3, 6, 8, 9);
-const JPO_M3 = array<i32, 40>(0, 2, 4, 5, 2, 3, 8, 9, 4, 8, 10, 11, 5, 9, 11, 12, 3, 1, 6, 7,
-                              8, 6, 13, 14, 9, 7, 14, 15, 10, 13, 16, 17, 11, 14, 17, 18, 12, 15, 18, 19);
+// tan(g pi / 16 - pi / 2), in the chart 1 / z beyond -1 and 1 (jpo_cell_end in kernels.inc).
+const JPO_CELL_END = array<f32, 17>(0.0, -0.19891236737965801, -0.41421356237309505, -0.66817863791929892, -1.0,
+                                    -0.66817863791929892, -0.41421356237309505, -0.19891236737965801, 0.0,
+                                    0.19891236737965801, 0.41421356237309505, 0.66817863791929892, 1.0,
+                                    0.66817863791929892, 0.41421356237309505, 0.19891236737965801, 0.0);
 
 struct JpoItem {
   first: u32,
@@ -48,6 +51,7 @@ struct JpoBlockBest {
   h: u32,
   sol: i32,
   pad: u32,
+  model: array<f32, 12>,
 }
 
 @group(0) @binding(0) var<storage, read> pts: array<f32>;
@@ -107,27 +111,17 @@ fn jpo_sample(base: u32, n: u32, m: i32, idx: ptr<function, array<u32, 5>>) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Real roots of a polynomial of degree 10 by Sturm bracketing + safeguarded Newton-bisection.
-
-fn jpo_polyval10(f: ptr<function, array<f32, 11>>, x: f32) -> f32 {
-  var fx = x + (*f)[9];
-  for (var i = 8; i >= 0; i--) {
-    fx = x * fx + (*f)[i];
-  }
-  return fx;
-}
+// Real roots of a polynomial of degree 10: a Sturm sequence on 16 cells, then Halley's method.
 
 fn jpo_signchanges(svec: ptr<function, array<f32, 30>>, x: f32) -> i32 {
   var f2 = (*svec)[29];
   var f1 = (*svec)[27] + x * (*svec)[28];
-  var neg_prev = select(0, 1, f1 < 0.0);
-  var count = select(0, 1, select(0, 1, f2 < 0.0) != neg_prev);
+  var neg_prev = f1 < 0.0;
+  var count = select(0, 1, (f2 < 0.0) != neg_prev);
   for (var i = 8; i >= 0; i--) {
     let f0 = ((*svec)[3 * i] + x * (*svec)[3 * i + 1]) * f1 + (*svec)[3 * i + 2] * f2;
-    let neg = select(0, 1, f0 < 0.0);
-    if (neg != neg_prev) {
-      count += 1;
-    }
+    let neg = f0 < 0.0;
+    count += select(0, 1, neg != neg_prev);
     neg_prev = neg;
     f2 = f1;
     f1 = f0;
@@ -135,193 +129,249 @@ fn jpo_signchanges(svec: ptr<function, array<f32, 30>>, x: f32) -> i32 {
   return count;
 }
 
-fn jpo_ridders_newton(fvec: ptr<function, array<f32, 11>>, a_in: f32, b_in: f32, root: ptr<function, f32>) -> i32 {
-  var a = a_in;
-  var b = b_in;
-  var fa = jpo_polyval10(fvec, a);
-  var fb = jpo_polyval10(fvec, b);
-  if ((fa < 0.0) == (fb < 0.0)) {
-    return 0;
+// The same at -infinity (left) or infinity, from the leading coefficients.
+fn jpo_signchanges_end(svec: ptr<function, array<f32, 30>>, left: bool) -> i32 {
+  let neg1 = ((*svec)[28] < 0.0) != left;
+  var count = select(0, 1, neg1 != ((*svec)[29] < 0.0));
+  for (var i = 8; i >= 0; i--) {
+    count += select(0, 1, ((*svec)[3 * i + 1] < 0.0) != left);
   }
-  var x = (a + b) * 0.5;
-  var dx_old = b - a;
-  var dx = dx_old;
-  for (var iter = 0; iter < 64; iter++) {
-    var fx = x + (*fvec)[9];
-    var fpx = 1.0;
-    for (var i = 8; i >= 0; i--) {
-      fpx = x * fpx + fx;
-      fx = x * fx + (*fvec)[i];
-    }
-    let xtol = JPO_TOL * (1.0 + abs(x));
-    if (fx == 0.0 || (b - a) < xtol) {
-      break;
-    }
-    if ((fx < 0.0) == (fa < 0.0)) {
-      a = x;
-      fa = fx;
-    } else {
-      b = x;
-      fb = fx;
-    }
-    var step = JPO_BIG;
-    if (abs(fpx) > 0.0) {
-      step = fx / fpx;
-    }
-    let nx = x - step;
-    if (nx > a && nx < b && abs(2.0 * fx) < abs(dx_old * fpx) && abs(step) < JPO_BIG) {
-      dx_old = dx;
-      dx = abs(step);
-      x = nx;
-      if (dx < xtol) {
-        break;
-      }
-    } else {
-      dx_old = dx;
-      dx = (b - a) * 0.5;
-      x = a + dx;
-    }
-  }
-  *root = x;
-  return 1;
+  return count;
 }
 
-fn jpo_sturm10(coeffs: ptr<function, array<f32, 11>>, roots: ptr<function, array<f32, 10>>) -> i32 {
-  if ((*coeffs)[10] == 0.0) {
-    return 0;
+fn jpo_sturm_sequence(c: ptr<function, array<f32, 11>>, fz: ptr<function, array<f32, 11>>,
+                      svec: ptr<function, array<f32, 30>>) -> bool {
+  if (!(abs((*c)[10]) > 0.0)) {
+    return false;
   }
-  var fvec: array<f32, 11>;
-  var svec: array<f32, 30>;
-  let c_inv = 1.0 / (*coeffs)[10];
+  let c_inv = 1.0 / (*c)[10];
+  var size = 0.0;
   for (var i = 0; i < 10; i++) {
-    fvec[i] = (*coeffs)[i] * c_inv;
+    let v = (*c)[i] * c_inv;
+    (*fz)[i] = v;
+    size += abs(v);
   }
-  fvec[10] = 1.0;
-
-  {
-    var f: array<f32, 30>;
-    for (var i = 0; i < 11; i++) {
-      f[i] = fvec[i];
-    }
-    for (var i = 0; i < 9; i++) {
-      f[11 + i] = fvec[i + 1] * (f32(i + 1) / 10.0);
-    }
-    f[20] = 1.0;
-    var o1 = 0;
-    var o2 = 11;
-    var o3 = 21;
-    for (var i = 0; i < 9; i++) {
-      let q1 = f[o1 + 10 - i] * f[o2 + 9 - i];
-      let q0 = f[o1 + 9 - i] * f[o2 + 9 - i] - f[o1 + 10 - i] * f[o2 + 8 - i];
-      f[o3] = f[o1] - q0 * f[o2];
-      for (var j = 1; j < 9 - i; j++) {
-        f[o3 + j] = f[o1 + j] - q1 * f[o2 + j - 1] - q0 * f[o2 + j];
-      }
-      let c = -abs(f[o3 + 8 - i]);
-      let ci = 1.0 / c;
-      for (var j = 0; j < 9 - i; j++) {
-        f[o3 + j] = f[o3 + j] * ci;
-      }
-      let tmp = o1;
-      o1 = o2;
-      o2 = o3;
-      o3 = tmp;
-      svec[3 * i] = q0;
-      svec[3 * i + 1] = q1;
-      svec[3 * i + 2] = c;
-    }
-    svec[27] = f[o1];
-    svec[28] = f[o1 + 1];
-    svec[29] = f[o2];
+  (*fz)[10] = 1.0;
+  if (!(size < JPO_BIG)) {
+    return false;
   }
-
-  var r0 = 0.0;
+  var f: array<f32, 33>;
+  for (var i = 0; i < 11; i++) {
+    f[i] = (*fz)[i];
+  }
   for (var i = 0; i < 10; i++) {
-    let v = abs(fvec[i]);
-    if (v > r0) {
-      r0 = v;
+    f[11 + i] = (*fz)[i + 1] * (f32(i + 1) / 10.0);
+  }
+  var o1 = 0;
+  var o2 = 11;
+  var o3 = 22;
+  for (var i = 0; i < 9; i++) {
+    let q1 = f[o1 + 10 - i] * f[o2 + 9 - i];
+    let q0 = f[o1 + 9 - i] * f[o2 + 9 - i] - f[o1 + 10 - i] * f[o2 + 8 - i];
+    f[o3] = f[o1] - q0 * f[o2];
+    for (var j = 1; j < 9 - i; j++) {
+      f[o3 + j] = f[o1 + j] - q1 * f[o2 + j - 1] - q0 * f[o2 + j];
     }
+    let lead = -abs(f[o3 + 8 - i]);
+    let li = 1.0 / lead;
+    for (var j = 0; j < 9 - i; j++) {
+      f[o3 + j] = f[o3 + j] * li;
+    }
+    let tmp = o1;
+    o1 = o2;
+    o2 = o3;
+    o3 = tmp;
+    (*svec)[3 * i] = q0;
+    (*svec)[3 * i + 1] = q1;
+    (*svec)[3 * i + 2] = lead;
   }
-  r0 = r0 + 1.0;
-  if (!(r0 < JPO_BIG)) {
-    return 0;
-  }
+  (*svec)[27] = f[o1];
+  (*svec)[28] = f[o1 + 1];
+  (*svec)[29] = f[o2];
+  return true;
+}
 
-  let sa0 = jpo_signchanges(&svec, -r0);
-  let sb0 = jpo_signchanges(&svec, r0);
-  if (sa0 - sb0 <= 0) {
-    return 0;
+// The cell of every real root, from the left: cell[k] for the k-th root, and passed[g] roots left of end g.
+fn jpo_root_cells(svec: ptr<function, array<f32, 30>>, cell: ptr<function, array<i32, 10>>,
+                  passed: ptr<function, array<i32, 17>>) -> i32 {
+  let first = jpo_signchanges_end(svec, true);
+  var n = 0;
+  (*passed)[0] = 0;
+  for (var g = 1; g <= 16; g++) {
+    var count: i32;
+    if (g == 16) {
+      count = jpo_signchanges_end(svec, false);
+    } else {
+      var x = JPO_CELL_END[g];
+      if (g < 4 || g > 12) {
+        x = 1.0 / x;
+      }
+      count = jpo_signchanges(svec, x);
+    }
+    let here = first - count;
+    (*passed)[g] = here;
+    for (var t = 0; t < 10; t++) {
+      if (n >= here || n >= 10) {
+        break;
+      }
+      (*cell)[n] = g - 1;
+      n += 1;
+    }
   }
+  return n;
+}
 
-  var sta: array<f32, JPO_STURM_STACK>;
-  var stb: array<f32, JPO_STURM_STACK>;
-  var stsa: array<i32, JPO_STURM_STACK>;
-  var stsb: array<i32, JPO_STURM_STACK>;
-  var stdp: array<i32, JPO_STURM_STACK>;
-  sta[0] = -r0;
-  stb[0] = r0;
-  stsa[0] = sa0;
-  stsb[0] = sb0;
-  stdp[0] = 0;
-  var sp = 1;
-  var n_roots = 0;
-  for (var guard = 0; guard < 20 * (JPO_STURM_DEPTH + 2) && sp > 0 && n_roots < 10; guard++) {
-    sp -= 1;
-    let a = sta[sp];
-    let b = stb[sp];
-    let sa = stsa[sp];
-    let sb = stsb[sp];
-    let depth = stdp[sp];
-    if (depth > JPO_STURM_DEPTH) {
-      continue;
+// Root number k of the cell. Returns false if there is none.
+fn jpo_root(fz: ptr<function, array<f32, 11>>, svec: ptr<function, array<f32, 30>>, k: i32, cell: i32, na_in: i32,
+            nb_in: i32, root: ptr<function, f32>) -> bool {
+  let outer = cell < 4 || cell >= 12;
+  var na = na_in;
+  var nb = nb_in;
+  var a = JPO_CELL_END[cell];
+  var b = JPO_CELL_END[cell + 1];
+  if (nb - na > 1) {
+    let first = jpo_signchanges_end(svec, true);
+    for (var depth = 0; depth < JPO_CELL_DEPTH; depth++) {
+      if (nb - na <= 1) {
+        break;
+      }
+      let m = (a + b) * 0.5;
+      var x = m;
+      if (outer) {
+        x = 1.0 / m;
+      }
+      let nm = first - jpo_signchanges(svec, x);
+      if (k < nm) {
+        b = m;
+        nb = nm;
+      } else {
+        a = m;
+        na = nm;
+      }
     }
-    if (b - a < JPO_TOL) {
-      (*roots)[n_roots] = b;
-      n_roots += 1;
-      continue;
-    }
-    let n_rts = sa - sb;
-    if (n_rts > 1) {
-      let c = (a + b) * 0.5;
-      let sc = jpo_signchanges(&svec, c);
-      if (sc > sb && sp < JPO_STURM_STACK) {
-        sta[sp] = c;
-        stb[sp] = b;
-        stsa[sp] = sc;
-        stsb[sp] = sb;
-        stdp[sp] = depth + 1;
-        sp += 1;
-      }
-      if (sa > sc && sp < JPO_STURM_STACK) {
-        sta[sp] = a;
-        stb[sp] = c;
-        stsa[sp] = sa;
-        stsb[sp] = sc;
-        stdp[sp] = depth + 1;
-        sp += 1;
-      }
-    } else if (n_rts == 1) {
-      var r: f32;
-      if (jpo_ridders_newton(&fvec, a, b, &r) != 0) {
-        (*roots)[n_roots] = r;
-        n_roots += 1;
-      }
+    if (nb - na > 1 && k != na) {
+      return false;
     }
   }
-  return n_roots;
+  var p: array<f32, 11>;
+  for (var i = 0; i < 11; i++) {
+    p[i] = select((*fz)[i], (*fz)[10 - i], outer);
+  }
+  var fa = p[10];
+  var fb = p[10];
+  for (var i = 9; i >= 0; i--) {
+    fa = fa * a + p[i];
+    fb = fb * b + p[i];
+  }
+  if ((fa < 0.0) == (fb < 0.0)) {
+    return false;
+  }
+  var dx = abs(b - a);
+  let tol = 5.0e-4 * dx;
+  var x = a + (b - a) * (fa / (fa - fb));
+  if (!((x - a) * (x - b) < 0.0)) {
+    x = (a + b) * 0.5;
+  }
+  for (var it = 0; it < 48; it++) {
+    var f = p[10] * x + p[9];
+    var g = p[10];
+    var h = 0.0;
+    for (var i = 8; i >= 0; i--) {
+      h = h * x + g;
+      g = g * x + f;
+      f = f * x + p[i];
+    }
+    if ((f < 0.0) == (fa < 0.0)) {
+      a = x;
+    } else {
+      b = x;
+    }
+    let gg = g * g;
+    let fh = f * h;
+    let step = f * g / (gg - fh);
+    let nx = x - step;
+    if ((nx - a) * (nx - b) <= 0.0 && abs(step) <= 0.5 * dx && gg > abs(fh)) {
+      x = nx;
+      dx = abs(step);
+    } else {
+      dx = abs(b - a) * 0.5;
+      x = (a + b) * 0.5;
+    }
+    if (!(dx > tol)) {
+      break;
+    }
+  }
+  if (outer) {
+    x = 1.0 / x;
+  }
+  *root = x;
+  return true;
 }
 
 // ---------------------------------------------------------------------------------------------------
 // Five-point relative pose (Nister).
 
-fn jpo_relpose_5pt(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f32, 15>>,
-                   E: ptr<function, array<f32, 90>>) -> i32 {
+// Adds the product of the quadric q[o ..] and entry e of E(x, y, z) to the cubic c.
+fn jpo_add_cubic(q: ptr<function, array<f32, 60>>, o: i32, N: ptr<function, array<f32, 36>>, e: i32,
+                 c: ptr<function, array<f32, 20>>) {
+  let x = (*N)[e];
+  let y = (*N)[9 + e];
+  let z = (*N)[18 + e];
+  let w = (*N)[27 + e];
+  let q0 = (*q)[o]; let q1 = (*q)[o + 1]; let q2 = (*q)[o + 2]; let q3 = (*q)[o + 3]; let q4 = (*q)[o + 4];
+  let q5 = (*q)[o + 5]; let q6 = (*q)[o + 6]; let q7 = (*q)[o + 7]; let q8 = (*q)[o + 8]; let q9 = (*q)[o + 9];
+  (*c)[0] += q0 * x;
+  (*c)[1] += q4 * y;
+  (*c)[2] += q0 * y + q1 * x;
+  (*c)[3] += q1 * y + q4 * x;
+  (*c)[4] += q0 * z + q2 * x;
+  (*c)[5] += q0 * w + q3 * x;
+  (*c)[6] += q4 * z + q5 * y;
+  (*c)[7] += q4 * w + q6 * y;
+  (*c)[8] += q1 * z + q2 * y + q5 * x;
+  (*c)[9] += q1 * w + q3 * y + q6 * x;
+  (*c)[10] += q2 * z + q7 * x;
+  (*c)[11] += q2 * w + q3 * z + q8 * x;
+  (*c)[12] += q3 * w + q9 * x;
+  (*c)[13] += q5 * z + q7 * y;
+  (*c)[14] += q5 * w + q6 * z + q8 * y;
+  (*c)[15] += q6 * w + q9 * y;
+  (*c)[16] += q7 * z;
+  (*c)[17] += q7 * w + q8 * z;
+  (*c)[18] += q8 * w + q9 * z;
+  (*c)[19] += q9 * w;
+}
+
+// Adds s times the product of entries e and f of E(x, y, z) to the quadric q[o ..].
+fn jpo_add_quadric(N: ptr<function, array<f32, 36>>, e: i32, f: i32, s: f32, q: ptr<function, array<f32, 60>>, o: i32) {
+  let a0 = s * (*N)[e];
+  let a1 = s * (*N)[9 + e];
+  let a2 = s * (*N)[18 + e];
+  let a3 = s * (*N)[27 + e];
+  let b0 = (*N)[f];
+  let b1 = (*N)[9 + f];
+  let b2 = (*N)[18 + f];
+  let b3 = (*N)[27 + f];
+  (*q)[o] += a0 * b0;
+  (*q)[o + 1] += a0 * b1 + a1 * b0;
+  (*q)[o + 2] += a0 * b2 + a2 * b0;
+  (*q)[o + 3] += a0 * b3 + a3 * b0;
+  (*q)[o + 4] += a1 * b1;
+  (*q)[o + 5] += a1 * b2 + a2 * b1;
+  (*q)[o + 6] += a1 * b3 + a3 * b1;
+  (*q)[o + 7] += a2 * b2;
+  (*q)[o + 8] += a2 * b3 + a3 * b2;
+  (*q)[o + 9] += a3 * b3;
+}
+
+fn jpo_5pt_setup(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f32, 15>>, N: ptr<function, array<f32, 36>>,
+                 A: ptr<function, array<f32, 60>>, c: ptr<function, array<f32, 11>>) -> bool {
   var V: array<f32, 45>;
   for (var k = 0; k < 5; k++) {
     var col: array<f32, 9>;
     for (var r = 0; r < 3; r++) {
-      for (var c = 0; c < 3; c++) {
-        col[3 * r + c] = (*b2)[3 * k + r] * (*b1)[3 * k + c];
+      for (var i = 0; i < 3; i++) {
+        col[3 * r + i] = (*b2)[3 * k + r] * (*b1)[3 * k + i];
       }
     }
     for (var j = 0; j < k; j++) {
@@ -334,33 +384,23 @@ fn jpo_relpose_5pt(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f3
         col[i] -= d * V[9 * j + i];
       }
     }
-    var nrm = 0.0;
-    for (var i = k; i < 9; i++) {
-      nrm += col[i] * col[i];
-    }
-    nrm = sqrt(nrm);
-    if (!(nrm > 0.0)) {
-      return 0;
-    }
-    V[9 * k + k] = col[k] + select(nrm, -nrm, col[k] < 0.0);
+    var tail = 0.0;
     for (var i = k + 1; i < 9; i++) {
-      V[9 * k + i] = col[i];
+      tail += col[i] * col[i];
     }
-    var vn = 0.0;
-    for (var i = k; i < 9; i++) {
-      vn += V[9 * k + i] * V[9 * k + i];
+    let nrm = sqrt(tail + col[k] * col[k]);
+    if (!(nrm > 0.0)) {
+      return false;
     }
-    if (!(vn > 0.0)) {
-      return 0;
-    }
-    vn = inverseSqrt(vn);
-    for (var i = k; i < 9; i++) {
-      V[9 * k + i] *= vn;
+    let head = col[k] + select(nrm, -nrm, col[k] < 0.0);
+    let vn = inverseSqrt(tail + head * head);
+    V[9 * k + k] = head * vn;
+    for (var i = k + 1; i < 9; i++) {
+      V[9 * k + i] = col[i] * vn;
     }
   }
-  var N: array<f32, 36>;
   for (var v = 0; v < 4; v++) {
-    var q: array<f32, 9>;
+    var q = array<f32, 9>();
     q[5 + v] = 1.0;
     for (var k = 4; k >= 0; k--) {
       var d = 0.0;
@@ -373,77 +413,58 @@ fn jpo_relpose_5pt(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f3
       }
     }
     for (var i = 0; i < 9; i++) {
-      N[9 * v + i] = q[i];
+      (*N)[9 * v + i] = q[i];
     }
   }
 
-  // WGSL zero-initializes var arrays automatically; no explicit zero loops needed.
   var C: array<f32, 200>;
-  var L: array<f32, 90>;
-  for (var i = 0; i < 3; i++) {
-    for (var j = i; j < 3; j++) {
-      let lo = 10 * (3 * i + j);
-      for (var k = 0; k < 3; k++) {
-        let n0 = N[3 * i + k];
-        let n1 = N[9 + 3 * i + k];
-        let n2 = N[18 + 3 * i + k];
-        let n3 = N[27 + 3 * i + k];
-        let m0 = N[3 * j + k];
-        let m1 = N[9 + 3 * j + k];
-        let m2 = N[18 + 3 * j + k];
-        let m3 = N[27 + 3 * j + k];
-        L[lo + 0] += n0 * m0;
-        L[lo + 1] += n0 * m1 + n1 * m0;
-        L[lo + 2] += n0 * m2 + n2 * m0;
-        L[lo + 3] += n0 * m3 + n3 * m0;
-        L[lo + 4] += n1 * m1;
-        L[lo + 5] += n1 * m2 + n2 * m1;
-        L[lo + 6] += n1 * m3 + n3 * m1;
-        L[lo + 7] += n2 * m2;
-        L[lo + 8] += n2 * m3 + n3 * m2;
-        L[lo + 9] += n3 * m3;
-      }
-    }
-  }
-  for (var m = 0; m < 10; m++) {
-    let tr = 0.5 * (L[m] + L[40 + m] + L[80 + m]);
-    L[m] -= tr;
-    L[40 + m] -= tr;
-    L[80 + m] -= tr;
-    L[30 + m] = L[10 + m];
-    L[60 + m] = L[20 + m];
-    L[70 + m] = L[50 + m];
-  }
-  for (var i = 0; i < 3; i++) {
-    for (var j = 0; j < 3; j++) {
-      let row = 20 * (3 * i + j);
-      for (var k = 0; k < 3; k++) {
-        for (var m = 0; m < 10; m++) {
-          let lm = L[10 * (3 * i + k) + m];
-          for (var b = 0; b < 4; b++) {
-            C[row + JPO_M3[4 * m + b]] += lm * N[9 * b + 3 * k + j];
-          }
+  {
+    // L = E E' - 0.5 trace(E E') I, symmetric: 00 01 02 11 12 22.
+    var L: array<f32, 60>;
+    var at = 0;
+    for (var i = 0; i < 3; i++) {
+      for (var j = i; j < 3; j++) {
+        for (var k = 0; k < 3; k++) {
+          jpo_add_quadric(N, 3 * i + k, 3 * j + k, 1.0, &L, at);
         }
-      }
-    }
-  }
-  for (var t = 0; t < 3; t++) {
-    let c1 = (t + 1) % 3;
-    let c2 = (t + 2) % 3;
-    var minor: array<f32, 10>;
-    for (var a = 0; a < 4; a++) {
-      for (var b = 0; b < 4; b++) {
-        minor[JPO_M2[4 * a + b]] += N[9 * a + 3 + c1] * N[9 * b + 6 + c2] - N[9 * a + 3 + c2] * N[9 * b + 6 + c1];
+        at += 10;
       }
     }
     for (var m = 0; m < 10; m++) {
-      for (var b = 0; b < 4; b++) {
-        C[180 + JPO_M3[4 * m + b]] += minor[m] * N[9 * b + t];
+      let tr = 0.5 * (L[m] + L[30 + m] + L[50 + m]);
+      L[m] -= tr;
+      L[30 + m] -= tr;
+      L[50 + m] -= tr;
+    }
+    for (var i = 0; i < 3; i++) {
+      let l0 = 10 * i;
+      let l1 = select(20 + 10 * i, 10, i == 0);
+      let l2 = select(30 + 10 * i, 20, i == 0);
+      for (var j = 0; j < 3; j++) {
+        var t = array<f32, 20>();
+        jpo_add_cubic(&L, l0, N, j, &t);
+        jpo_add_cubic(&L, l1, N, 3 + j, &t);
+        jpo_add_cubic(&L, l2, N, 6 + j, &t);
+        for (var m = 0; m < 20; m++) {
+          C[20 * (3 * i + j) + m] = t[m];
+        }
       }
+    }
+    // det(E), expanded along the first row; the three minors take the place of L.
+    var t: array<f32, 20>;
+    L = array<f32, 60>();
+    for (var i = 0; i < 3; i++) {
+      let c1 = select(i + 1, 0, i == 2);
+      let c2 = select(i - 1, 2, i == 0);
+      jpo_add_quadric(N, 3 + c1, 6 + c2, 1.0, &L, 10 * i);
+      jpo_add_quadric(N, 3 + c2, 6 + c1, -1.0, &L, 10 * i);
+      jpo_add_cubic(&L, 10 * i, N, i, &t);
+    }
+    for (var m = 0; m < 20; m++) {
+      C[180 + m] = t[m];
     }
   }
 
-  // Forward Gaussian elimination on columns 0..9, then back-substitution on columns 10..19 only.
   for (var col = 0; col < 10; col++) {
     var piv = col;
     var best = abs(C[20 * col + col]);
@@ -455,36 +476,37 @@ fn jpo_relpose_5pt(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f3
       }
     }
     if (!(best > 0.0)) {
-      return 0;
+      return false;
     }
-    if (piv != col) {
-      for (var c = col; c < 20; c++) {
-        let tmp = C[20 * col + c];
-        C[20 * col + c] = C[20 * piv + c];
-        C[20 * piv + c] = tmp;
-      }
+    var row: array<f32, 20>;
+    let inv = 1.0 / C[20 * piv + col];
+    for (var j = col + 1; j < 20; j++) {
+      let v = C[20 * piv + j] * inv;
+      row[j] = v;
+      C[20 * piv + j] = C[20 * col + j];
+      C[20 * col + j] = v;
     }
-    let inv = 1.0 / C[20 * col + col];
-    for (var c = col + 1; c < 20; c++) {
-      C[20 * col + c] *= inv;
-    }
+    C[20 * piv + col] = C[20 * col + col];
     for (var r = col + 1; r < 10; r++) {
       let f = C[20 * r + col];
-      if (f != 0.0) {
-        for (var c = col + 1; c < 20; c++) {
-          C[20 * r + c] -= f * C[20 * col + c];
-        }
+      for (var j = col + 1; j < 20; j++) {
+        C[20 * r + j] -= f * row[j];
       }
     }
   }
-  for (var col = 9; col > 0; col--) {
-    for (var r = 0; r < col; r++) {
-      let f = C[20 * r + col];
-      if (f != 0.0) {
-        for (var c = 10; c < 20; c++) {
-          C[20 * r + c] -= f * C[20 * col + c];
-        }
+  for (var r = 9; r >= 4; r--) {
+    var row: array<f32, 10>;
+    for (var j = 0; j < 10; j++) {
+      row[j] = C[20 * r + 10 + j];
+    }
+    for (var k = r + 1; k < 10; k++) {
+      let f = C[20 * r + k];
+      for (var j = 0; j < 10; j++) {
+        row[j] -= f * (*A)[10 * (k - 4) + j];
       }
+    }
+    for (var j = 0; j < 10; j++) {
+      (*A)[10 * (r - 4) + j] = row[j];
     }
   }
 
@@ -492,29 +514,27 @@ fn jpo_relpose_5pt(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f3
   var Q: array<f32, 12>;
   var R: array<f32, 15>;
   for (var i = 0; i < 3; i++) {
-    let ra = 20 * (4 + 2 * i) + 10;
-    let rb = 20 * (5 + 2 * i) + 10;
-    P[4 * i + 0] = C[ra + 2];
-    P[4 * i + 1] = C[ra + 1] - C[rb + 2];
-    P[4 * i + 2] = C[ra + 0] - C[rb + 1];
-    P[4 * i + 3] = -C[rb + 0];
-    Q[4 * i + 0] = C[ra + 5];
-    Q[4 * i + 1] = C[ra + 4] - C[rb + 5];
-    Q[4 * i + 2] = C[ra + 3] - C[rb + 4];
-    Q[4 * i + 3] = -C[rb + 3];
-    R[5 * i + 0] = C[ra + 9];
-    R[5 * i + 1] = C[ra + 8] - C[rb + 9];
-    R[5 * i + 2] = C[ra + 7] - C[rb + 8];
-    R[5 * i + 3] = C[ra + 6] - C[rb + 7];
-    R[5 * i + 4] = -C[rb + 6];
+    let ra = 20 * i;
+    let rb = ra + 10;
+    P[4 * i + 0] = (*A)[ra + 2];
+    P[4 * i + 1] = (*A)[ra + 1] - (*A)[rb + 2];
+    P[4 * i + 2] = (*A)[ra + 0] - (*A)[rb + 1];
+    P[4 * i + 3] = -(*A)[rb + 0];
+    Q[4 * i + 0] = (*A)[ra + 5];
+    Q[4 * i + 1] = (*A)[ra + 4] - (*A)[rb + 5];
+    Q[4 * i + 2] = (*A)[ra + 3] - (*A)[rb + 4];
+    Q[4 * i + 3] = -(*A)[rb + 3];
+    R[5 * i + 0] = (*A)[ra + 9];
+    R[5 * i + 1] = (*A)[ra + 8] - (*A)[rb + 9];
+    R[5 * i + 2] = (*A)[ra + 7] - (*A)[rb + 8];
+    R[5 * i + 3] = (*A)[ra + 6] - (*A)[rb + 7];
+    R[5 * i + 4] = -(*A)[rb + 6];
   }
-  // Keep Pc copy to work around Apple Metal compiler bug on macOS 26 / M5 Pro through Dawn.
-  var Pc = P;
-  var c: array<f32, 11>;
+  *c = array<f32, 11>();
   for (var t = 0; t < 3; t++) {
-    let j = (t + 1) % 3;
-    let k = (t + 2) % 3;
-    var mnr: array<f32, 8>;
+    let j = select(t + 1, 0, t == 2);
+    let k = select(t - 1, 2, t == 0);
+    var mnr = array<f32, 8>();
     for (var a = 0; a < 4; a++) {
       for (var b = 0; b < 5; b++) {
         mnr[a + b] += Q[4 * j + a] * R[5 * k + b] - Q[4 * k + a] * R[5 * j + b];
@@ -522,132 +542,108 @@ fn jpo_relpose_5pt(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f3
     }
     for (var a = 0; a < 4; a++) {
       for (var d = 0; d < 8; d++) {
-        c[a + d] += Pc[4 * t + a] * mnr[d];
+        (*c)[a + d] += P[4 * t + a] * mnr[d];
       }
     }
   }
+  return true;
+}
 
-  var roots: array<f32, 10>;
-  let n_roots = jpo_sturm10(&c, &roots);
-
-  var n_sols = 0;
-  for (var s = 0; s < n_roots; s++) {
-    var z = roots[s];
-    var bx: array<f32, 3>;
-    var by: array<f32, 3>;
-    var bb: array<f32, 3>;
-    for (var i = 0; i < 3; i++) {
-      bx[i] = ((P[4 * i + 3] * z + P[4 * i + 2]) * z + P[4 * i + 1]) * z + P[4 * i + 0];
-      by[i] = ((Q[4 * i + 3] * z + Q[4 * i + 2]) * z + Q[4 * i + 1]) * z + Q[4 * i + 0];
-      bb[i] = (((R[5 * i + 4] * z + R[5 * i + 3]) * z + R[5 * i + 2]) * z + R[5 * i + 1]) * z + R[5 * i + 0];
-    }
-    var i0 = 0;
-    var i1 = 1;
-    var det = bx[0] * by[1] - bx[1] * by[0];
-    let d02 = bx[0] * by[2] - bx[2] * by[0];
-    let d12 = bx[1] * by[2] - bx[2] * by[1];
-    if (abs(d02) > abs(det)) {
-      det = d02;
-      i0 = 0;
-      i1 = 2;
-    }
-    if (abs(d12) > abs(det)) {
-      det = d12;
-      i0 = 1;
-      i1 = 2;
-    }
-    if (!(abs(det) > 0.0)) {
-      continue;
-    }
-    var x = (-bb[i0] * by[i1] + bb[i1] * by[i0]) / det;
-    var y = (-bx[i0] * bb[i1] + bx[i1] * bb[i0]) / det;
-
-    // Sparse scalarized Gauss-Newton polish.
-    for (var it = 0; it < JPO_POLISH_STEPS; it++) {
-      let xx = x * x;
-      let yy = y * y;
-      let zz = z * z;
-      let xy = x * y;
-      let xz = x * z;
-      let yz = y * z;
-      var lhs_m = array<f32, 10>(xx * x, yy * y, xx * y, x * yy, xx * z, xx, yy * z, yy, xy * z, xy);
-      var lhs_gx = array<f32, 10>(3.0 * xx, 0.0, 2.0 * xy, yy, 2.0 * xz, 2.0 * x, 0.0, 0.0, yz, y);
-      var lhs_gy = array<f32, 10>(0.0, 3.0 * yy, xx, 2.0 * xy, 0.0, 0.0, 2.0 * yz, 2.0 * y, xz, x);
-      var lhs_gz = array<f32, 10>(0.0, 0.0, 0.0, 0.0, xx, 0.0, yy, 0.0, xy, 0.0);
-      let m10 = x * zz;
-      let m13 = y * zz;
-      let m16 = zz * z;
-      let g10z = 2.0 * xz;
-      let g13z = 2.0 * yz;
-      let g16z = 3.0 * zz;
-      let g17z = 2.0 * z;
-      var a00 = 0.0;
-      var a01 = 0.0;
-      var a02 = 0.0;
-      var a11 = 0.0;
-      var a12 = 0.0;
-      var a22 = 0.0;
-      var g0 = 0.0;
-      var g1 = 0.0;
-      var g2 = 0.0;
-      for (var r = 0; r < 10; r++) {
-        let ro = 20 * r + 10;
-        let c0 = C[ro];
-        let c1 = C[ro + 1];
-        let c2 = C[ro + 2];
-        let c3 = C[ro + 3];
-        let c4 = C[ro + 4];
-        let c5 = C[ro + 5];
-        let c6 = C[ro + 6];
-        let c7 = C[ro + 7];
-        let c8 = C[ro + 8];
-        let c9 = C[ro + 9];
-        let f = lhs_m[r] + c0 * m10 + c1 * xz + c2 * x + c3 * m13 + c4 * yz + c5 * y + c6 * m16 + c7 * zz + c8 * z + c9;
-        let fx = lhs_gx[r] + c0 * zz + c1 * z + c2;
-        let fy = lhs_gy[r] + c3 * zz + c4 * z + c5;
-        let fz = lhs_gz[r] + c0 * g10z + c1 * x + c3 * g13z + c4 * y + c6 * g16z + c7 * g17z + c8;
-        a00 += fx * fx;
-        a01 += fx * fy;
-        a02 += fx * fz;
-        a11 += fy * fy;
-        a12 += fy * fz;
-        a22 += fz * fz;
-        g0 += fx * f;
-        g1 += fy * f;
-        g2 += fz * f;
-      }
-      let c00 = a11 * a22 - a12 * a12;
-      let c01 = a02 * a12 - a01 * a22;
-      let c02 = a01 * a12 - a02 * a11;
-      let dt = a00 * c00 + a01 * c01 + a02 * c02;
-      if (!(abs(dt) > 0.0)) {
-        break;
-      }
-      let c11 = a00 * a22 - a02 * a02;
-      let c12 = a01 * a02 - a00 * a12;
-      let c22 = a00 * a11 - a01 * a01;
-      let idt = 1.0 / dt;
-      let dx = (c00 * g0 + c01 * g1 + c02 * g2) * idt;
-      let dy = (c01 * g0 + c11 * g1 + c12 * g2) * idt;
-      let dz = (c02 * g0 + c12 * g1 + c22 * g2) * idt;
-      if (!(abs(dx) + abs(dy) + abs(dz) < JPO_BIG)) {
-        break;
-      }
-      x -= dx;
-      y -= dy;
-      z -= dz;
-    }
-    let nrm2 = x * x + y * y + z * z + 1.0;
-    if (!(nrm2 < JPO_BIG)) {
-      continue;
-    }
-    let inv = inverseSqrt(nrm2);
-    for (var i = 0; i < 9; i++) {
-      (*E)[9 * n_sols + i] = (N[i] * x + N[9 + i] * y + N[18 + i] * z + N[27 + i]) * inv;
-    }
-    n_sols += 1;
+// x and y of a root z, from the two of the three equations with the largest determinant.
+fn jpo_5pt_xy(A: ptr<function, array<f32, 60>>, z: f32, xyz: ptr<function, vec3f>) -> bool {
+  var bx: array<f32, 3>;
+  var by: array<f32, 3>;
+  var bb: array<f32, 3>;
+  for (var i = 0; i < 3; i++) {
+    let ra = 20 * i;
+    let rb = ra + 10;
+    bx[i] = (((*A)[ra] - (*A)[rb + 1] - (*A)[rb] * z) * z + ((*A)[ra + 1] - (*A)[rb + 2])) * z + (*A)[ra + 2];
+    by[i] = (((*A)[ra + 3] - (*A)[rb + 4] - (*A)[rb + 3] * z) * z + ((*A)[ra + 4] - (*A)[rb + 5])) * z + (*A)[ra + 5];
+    bb[i] = ((((*A)[ra + 6] - (*A)[rb + 7] - (*A)[rb + 6] * z) * z + ((*A)[ra + 7] - (*A)[rb + 8])) * z +
+             ((*A)[ra + 8] - (*A)[rb + 9])) * z + (*A)[ra + 9];
   }
-  return n_sols;
+  var det = bx[0] * by[1] - bx[1] * by[0];
+  var nx = bb[1] * by[0] - bb[0] * by[1];
+  var ny = bx[1] * bb[0] - bx[0] * bb[1];
+  for (var i = 0; i < 2; i++) {
+    let d = bx[i] * by[2] - bx[2] * by[i];
+    if (abs(d) > abs(det)) {
+      det = d;
+      nx = bb[2] * by[i] - bb[i] * by[2];
+      ny = bx[2] * bb[i] - bx[i] * bb[2];
+    }
+  }
+  if (!(abs(det) > 0.0)) {
+    return false;
+  }
+  let di = 1.0 / det;
+  *xyz = vec3f(nx * di, ny * di, z);
+  return true;
+}
+
+// Gauss-Newton steps on the six eliminated constraints.
+fn jpo_5pt_polish(A: ptr<function, array<f32, 60>>, xyz: ptr<function, vec3f>) {
+  var x = (*xyz).x;
+  var y = (*xyz).y;
+  var z = (*xyz).z;
+  for (var it = 0; it < JPO_POLISH_STEPS; it++) {
+    let xx = x * x;
+    let yy = y * y;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    var lead = array<f32, 6>(xx * z, xx, yy * z, yy, xy * z, xy);
+    var lead_x = array<f32, 6>(2.0 * xz, 2.0 * x, 0.0, 0.0, yz, y);
+    var lead_y = array<f32, 6>(0.0, 0.0, 2.0 * yz, 2.0 * y, xz, x);
+    var lead_z = array<f32, 6>(xx, 0.0, yy, 0.0, xy, 0.0);
+    var a00 = 0.0;
+    var a01 = 0.0;
+    var a02 = 0.0;
+    var a11 = 0.0;
+    var a12 = 0.0;
+    var a22 = 0.0;
+    var g0 = 0.0;
+    var g1 = 0.0;
+    var g2 = 0.0;
+    for (var r = 0; r < 6; r++) {
+      let o = 10 * r;
+      let c0 = (*A)[o]; let c1 = (*A)[o + 1]; let c2 = (*A)[o + 2]; let c3 = (*A)[o + 3]; let c4 = (*A)[o + 4];
+      let c5 = (*A)[o + 5]; let c6 = (*A)[o + 6]; let c7 = (*A)[o + 7]; let c8 = (*A)[o + 8]; let c9 = (*A)[o + 9];
+      let px = (c0 * z + c1) * z + c2;
+      let py = (c3 * z + c4) * z + c5;
+      let f = lead[r] + x * px + y * py + ((c6 * z + c7) * z + c8) * z + c9;
+      let fx = lead_x[r] + px;
+      let fy = lead_y[r] + py;
+      let fz = lead_z[r] + x * (2.0 * c0 * z + c1) + y * (2.0 * c3 * z + c4) + (3.0 * c6 * z + 2.0 * c7) * z + c8;
+      a00 += fx * fx;
+      a01 += fx * fy;
+      a02 += fx * fz;
+      a11 += fy * fy;
+      a12 += fy * fz;
+      a22 += fz * fz;
+      g0 += fx * f;
+      g1 += fy * f;
+      g2 += fz * f;
+    }
+    let c00 = a11 * a22 - a12 * a12;
+    let c01 = a02 * a12 - a01 * a22;
+    let c02 = a01 * a12 - a02 * a11;
+    let dt = a00 * c00 + a01 * c01 + a02 * c02;
+    let c11 = a00 * a22 - a02 * a02;
+    let c12 = a01 * a02 - a00 * a12;
+    let c22 = a00 * a11 - a01 * a01;
+    let idt = 1.0 / dt;
+    let dx = (c00 * g0 + c01 * g1 + c02 * g2) * idt;
+    let dy = (c01 * g0 + c11 * g1 + c12 * g2) * idt;
+    let dz = (c02 * g0 + c12 * g1 + c22 * g2) * idt;
+    if (!(abs(dx) + abs(dy) + abs(dz) < JPO_BIG)) {
+      break;
+    }
+    x -= dx;
+    y -= dy;
+    z -= dz;
+  }
+  *xyz = vec3f(x, y, z);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -961,86 +957,137 @@ fn jpo_p3p(xin: ptr<function, array<f32, 9>>, Xin: ptr<function, array<f32, 9>>,
 // ---------------------------------------------------------------------------------------------------
 // Scores (division-free outlier test, warp-uniform start).
 
-fn jpo_essential_poses_at(E: ptr<function, array<f32, 90>>, eo: i32, P: ptr<function, array<f32, 48>>) {
-  let e0 = (*E)[eo]; let e1 = (*E)[eo + 1]; let e2 = (*E)[eo + 2];
-  let e3 = (*E)[eo + 3]; let e4 = (*E)[eo + 4]; let e5 = (*E)[eo + 5];
-  let e6 = (*E)[eo + 6]; let e7 = (*E)[eo + 7]; let e8 = (*E)[eo + 8];
-  let c0 = vec3f(e0, e3, e6);
-  let c1 = vec3f(e1, e4, e7);
-  let c2 = vec3f(e2, e5, e8);
+// A pose: R by rows, then t.
+struct JpoPose {
+  r0: vec3f,
+  r1: vec3f,
+  r2: vec3f,
+  t: vec3f,
+}
+
+// The frames of an essential matrix (kernels.inc): R = sg (w0 v0' + w1 v1') + w2 v2', t = +-w2.
+struct JpoFrames {
+  w0: vec3f,
+  w1: vec3f,
+  w2: vec3f,
+  v0: vec3f,
+  v1: vec3f,
+  v2: vec3f,
+}
+
+// An essential matrix by rows; ok is false where x, y, z have none.
+struct JpoEssential {
+  e0: vec3f,
+  e1: vec3f,
+  e2: vec3f,
+  ok: bool,
+}
+
+fn jpo_5pt_essential(N: ptr<function, array<f32, 36>>, xyz: vec3f) -> JpoEssential {
+  var E: JpoEssential;
+  let nrm2 = dot(xyz, xyz) + 1.0;
+  E.ok = nrm2 < JPO_BIG;
+  let s = vec4f(xyz, 1.0) * inverseSqrt(nrm2);
+  let n0 = mat3x3f((*N)[0], (*N)[1], (*N)[2], (*N)[3], (*N)[4], (*N)[5], (*N)[6], (*N)[7], (*N)[8]);
+  let n1 = mat3x3f((*N)[9], (*N)[10], (*N)[11], (*N)[12], (*N)[13], (*N)[14], (*N)[15], (*N)[16], (*N)[17]);
+  let n2 = mat3x3f((*N)[18], (*N)[19], (*N)[20], (*N)[21], (*N)[22], (*N)[23], (*N)[24], (*N)[25], (*N)[26]);
+  let n3 = mat3x3f((*N)[27], (*N)[28], (*N)[29], (*N)[30], (*N)[31], (*N)[32], (*N)[33], (*N)[34], (*N)[35]);
+  E.e0 = s.x * n0[0] + s.y * n1[0] + s.z * n2[0] + s.w * n3[0];
+  E.e1 = s.x * n0[1] + s.y * n1[1] + s.z * n2[1] + s.w * n3[1];
+  E.e2 = s.x * n0[2] + s.y * n1[2] + s.z * n2[2] + s.w * n3[2];
+  return E;
+}
+
+fn jpo_essential_frames(E: JpoEssential) -> JpoFrames {
+  let c0 = vec3f(E.e0.x, E.e1.x, E.e2.x);
+  let c1 = vec3f(E.e0.y, E.e1.y, E.e2.y);
+  let c2 = vec3f(E.e0.z, E.e1.z, E.e2.z);
   let u12 = cross(c0, c1);
   let u13 = cross(c0, c2);
   let u23 = cross(c1, c2);
   let n12 = dot(u12, u12);
   let n13 = dot(u13, u13);
   let n23 = dot(u23, u23);
-  var w1 = c0;
-  var w2 = u12;
-  if (n12 > n13) {
-    if (n12 <= n23) {
-      w1 = c1;
-      w2 = u23;
-    }
-  } else {
-    if (n13 > n23) {
-      w1 = c0;
-      w2 = u13;
+  let use13 = n13 >= n12;
+  let use23 = n23 >= select(n12, n13, use13);
+  var F: JpoFrames;
+  F.w1 = normalize(select(c0, c1, use23));
+  F.w2 = normalize(select(select(u12, u13, use13), u23, use23));
+  F.w0 = cross(F.w1, F.w2);
+  F.v0 = normalize(F.w1.x * E.e0 + F.w1.y * E.e1 + F.w1.z * E.e2);
+  let v = -(F.w0.x * E.e0 + F.w0.y * E.e1 + F.w0.z * E.e2);
+  F.v1 = normalize(v - dot(F.v0, v) * F.v0);
+  F.v2 = cross(F.v0, F.v1);
+  return F;
+}
+
+fn jpo_motion(F: JpoFrames, m: i32) -> JpoPose {
+  let sg = select(-1.0, 1.0, m < 2);
+  var P: JpoPose;
+  P.r0 = sg * (F.w0.x * F.v0 + F.w1.x * F.v1) + F.w2.x * F.v2;
+  P.r1 = sg * (F.w0.y * F.v0 + F.w1.y * F.v1) + F.w2.y * F.v2;
+  P.r2 = sg * (F.w0.z * F.v0 + F.w1.z * F.v1) + F.w2.z * F.v2;
+  P.t = select(-F.w2, F.w2, (m & 1) == 0);
+  return P;
+}
+
+// The motion that has the five sample points in front of both cameras, or -1.
+fn jpo_front_motion(F: JpoFrames, b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f32, 15>>) -> i32 {
+  var m = -1;
+  var sg = 1.0;
+  var st = 1.0;
+  for (var k = 0; k < 5; k++) {
+    let p3 = vec3f((*b1)[3 * k], (*b1)[3 * k + 1], (*b1)[3 * k + 2]);
+    let q3 = vec3f((*b2)[3 * k], (*b2)[3 * k + 1], (*b2)[3 * k + 2]);
+    let p = dot(F.v2, p3);
+    let q = dot(F.w2, q3);
+    let flat_part = dot(F.v0, p3) * dot(F.w0, q3) + dot(F.v1, p3) * dot(F.w1, q3);
+    if (k == 0) {
+      for (var r = 0; r < 2; r++) {
+        let a = p * q + select(-flat_part, flat_part, r == 0);
+        let l1 = a * q - p;
+        let l2 = q - a * p;
+        let md = 0.01 - 0.01 * a * a;
+        if (l1 > md && l2 > md) {
+          m = 2 * r;
+        }
+        if (-l1 > md && -l2 > md) {
+          m = 2 * r + 1;
+        }
+      }
+      if (m < 0) {
+        return -1;
+      }
+      sg = select(-1.0, 1.0, m < 2);
+      st = select(-1.0, 1.0, (m & 1) == 0);
     } else {
-      w1 = c1;
-      w2 = u23;
+      let a = p * q + sg * flat_part;
+      let md = 0.01 - 0.01 * a * a;
+      if (!(st * (a * q - p) > md && st * (q - a * p) > md)) {
+        return -1;
+      }
     }
   }
-  w1 = w1 * inverseSqrt(dot(w1, w1));
-  w2 = w2 * inverseSqrt(dot(w2, w2));
-  let w0 = -cross(w2, w1);
-  var v0 = vec3f(w1.x * e0 + w1.y * e3 + w1.z * e6,
-                 w1.x * e1 + w1.y * e4 + w1.z * e7,
-                 w1.x * e2 + w1.y * e5 + w1.z * e8);
-  var v1 = -vec3f(w0.x * e0 + w0.y * e3 + w0.z * e6,
-                  w0.x * e1 + w0.y * e4 + w0.z * e7,
-                  w0.x * e2 + w0.y * e5 + w0.z * e8);
-  v0 = v0 * inverseSqrt(dot(v0, v0));
-  v1 = v1 - dot(v0, v1) * v0;
-  v1 = v1 * inverseSqrt(dot(v1, v1));
-  let v2 = cross(v0, v1);
-  for (var k = 0; k < 2; k++) {
-    let sg = select(-1.0, 1.0, k == 0);
-    let r0 = sg * (w0.x * v0 + w1.x * v1) + w2.x * v2;
-    let r1 = sg * (w0.y * v0 + w1.y * v1) + w2.y * v2;
-    let r2 = sg * (w0.z * v0 + w1.z * v1) + w2.z * v2;
-    for (var j = 0; j < 2; j++) {
-      let o = 12 * (2 * k + j);
-      (*P)[o + 0] = r0.x; (*P)[o + 1] = r0.y; (*P)[o + 2] = r0.z;
-      (*P)[o + 3] = r1.x; (*P)[o + 4] = r1.y; (*P)[o + 5] = r1.z;
-      (*P)[o + 6] = r2.x; (*P)[o + 7] = r2.y; (*P)[o + 8] = r2.z;
-      let t = select(-w2, w2, j == 0);
-      (*P)[o + 9] = t.x; (*P)[o + 10] = t.y; (*P)[o + 11] = t.z;
-    }
-  }
+  return m;
 }
 
-fn jpo_cheirality_at(P: ptr<function, array<f32, 48>>, po: i32, b10: f32, b11: f32, b12: f32, b20: f32, b21: f32,
-                     b22: f32) -> i32 {
-  let r0 = (*P)[po + 0] * b10 + (*P)[po + 1] * b11 + (*P)[po + 2] * b12;
-  let r1 = (*P)[po + 3] * b10 + (*P)[po + 4] * b11 + (*P)[po + 5] * b12;
-  let r2 = (*P)[po + 6] * b10 + (*P)[po + 7] * b11 + (*P)[po + 8] * b12;
-  let a = -(r0 * b20 + r1 * b21 + r2 * b22);
-  let bb1 = -(r0 * (*P)[po + 9] + r1 * (*P)[po + 10] + r2 * (*P)[po + 11]);
-  let bb2 = b20 * (*P)[po + 9] + b21 * (*P)[po + 10] + b22 * (*P)[po + 11];
-  let l1 = bb1 - a * bb2;
-  let l2 = -a * bb1 + bb2;
+fn jpo_cheirality(P: JpoPose, b1: vec3f, b2: vec3f) -> bool {
+  let r = vec3f(dot(P.r0, b1), dot(P.r1, b1), dot(P.r2, b1));
+  let a = -dot(r, b2);
+  let bb1 = -dot(r, P.t);
+  let bb2 = dot(b2, P.t);
   let md = 0.01 * (1.0 - a * a);
-  return select(0, 1, l1 > md && l2 > md);
+  return bb1 - a * bb2 > md && -a * bb1 + bb2 > md;
 }
 
-fn jpo_score_rel_at(P: ptr<function, array<f32, 48>>, po: i32, E: ptr<function, array<f32, 90>>, eo: i32,
-                    off: u32, n: u32, inv_sq_thr: f32, bound: f32, start: u32, pre_k: u32, pre_min: u32) -> f32 {
+fn jpo_score_rel(P: JpoPose, E: JpoEssential, off: u32, n: u32, inv_sq_thr: f32, bound: f32, start: u32, pre_k: u32,
+                 pre_min: u32) -> f32 {
   var score_sum = 0.0;
   var inl = 0u;
   let sq_thr = 1.0 / inv_sq_thr;
-  let e0 = (*E)[eo + 0]; let e1 = (*E)[eo + 1]; let e2 = (*E)[eo + 2];
-  let e3 = (*E)[eo + 3]; let e4 = (*E)[eo + 4]; let e5 = (*E)[eo + 5];
-  let e6 = (*E)[eo + 6]; let e7 = (*E)[eo + 7]; let e8 = (*E)[eo + 8];
+  let e0 = E.e0.x; let e1 = E.e0.y; let e2 = E.e0.z;
+  let e3 = E.e1.x; let e4 = E.e1.y; let e5 = E.e1.z;
+  let e6 = E.e2.x; let e7 = E.e2.y; let e8 = E.e2.z;
   for (var i = 0u; i < n; i++) {
     var pi = start + i;
     if (pi >= n) {
@@ -1063,7 +1110,7 @@ fn jpo_score_rel_at(P: ptr<function, array<f32, 48>>, po: i32, E: ptr<function, 
     if (c2 < den) {
       let i1 = inverseSqrt(x1 * x1 + y1 * y1 + 1.0);
       let i2 = inverseSqrt(x2 * x2 + y2 * y2 + 1.0);
-      if (jpo_cheirality_at(P, po, x1 * i1, y1 * i1, i1, x2 * i2, y2 * i2, i2) != 0) {
+      if (jpo_cheirality(P, vec3f(x1, y1, 1.0) * i1, vec3f(x2, y2, 1.0) * i2)) {
         add = c2 / den;
         inl += 1u;
       }
@@ -1151,56 +1198,75 @@ fn jpo_rel_sample(off: u32, n: u32, seed: u32, problem: u32, iter: u32, b1: ptr<
 }
 
 fn jpo_rel_hypothesis(off: u32, n: u32, seed: u32, problem: u32, iter: u32, inv_sq_thr: f32, bound: f32,
-                      pre_k: u32, pre_min: u32, best_sol: ptr<function, i32>) -> f32 {
+                      pre_k: u32, pre_min: u32, best_sol: ptr<function, i32>,
+                      model: ptr<function, array<f32, 12>>) -> f32 {
   let start = jpo_hash(jpo_sample_base(seed, problem, iter & ~31u) ^ 0x5bd1e995u) % n;
+  *best_sol = -1;
   var b1: array<f32, 15>;
   var b2: array<f32, 15>;
-  var E: array<f32, 90>;
+  var N: array<f32, 36>;
+  var A: array<f32, 60>;
+  // The solutions with the five points in front of the cameras, gathered before any is scored: the
+  // invocations of a subgroup keep different ones.
+  var kept: array<vec3f, 10>;
+  var kept_root: array<i32, 10>;
+  var n_kept = 0;
   jpo_rel_sample(off, n, seed, problem, iter, &b1, &b2);
-  let ns = jpo_relpose_5pt(&b1, &b2, &E);
+  {
+    var c: array<f32, 11>;
+    var fz: array<f32, 11>;
+    var svec: array<f32, 30>;
+    var cell: array<i32, 10>;
+    var passed: array<i32, 17>;
+    if (!jpo_5pt_setup(&b1, &b2, &N, &A, &c)) {
+      return JPO_BIG;
+    }
+    if (!jpo_sturm_sequence(&c, &fz, &svec)) {
+      return JPO_BIG;
+    }
+    let n_roots = jpo_root_cells(&svec, &cell, &passed);
+    for (var k = 0; k < n_roots; k++) {
+      var z: f32;
+      var xyz: vec3f;
+      let g = cell[k];
+      if (!jpo_root(&fz, &svec, k, g, passed[g], passed[g + 1], &z)) {
+        continue;
+      }
+      if (!jpo_5pt_xy(&A, z, &xyz)) {
+        continue;
+      }
+      let E = jpo_5pt_essential(&N, xyz);
+      if (!E.ok) {
+        continue;
+      }
+      if (jpo_front_motion(jpo_essential_frames(E), &b1, &b2) < 0) {
+        continue;
+      }
+      kept[n_kept] = xyz;
+      kept_root[n_kept] = k;
+      n_kept += 1;
+    }
+  }
   var best = JPO_BIG;
-  *best_sol = -1;
-  for (var s = 0; s < ns; s++) {
-    var P4: array<f32, 48>;
-    jpo_essential_poses_at(&E, 9 * s, &P4);
-    for (var k = 0; k < 2; k++) {
-      let o = 24 * k;
-      let r0 = P4[o + 0] * b1[0] + P4[o + 1] * b1[1] + P4[o + 2] * b1[2];
-      let r1 = P4[o + 3] * b1[0] + P4[o + 4] * b1[1] + P4[o + 5] * b1[2];
-      let r2 = P4[o + 6] * b1[0] + P4[o + 7] * b1[1] + P4[o + 8] * b1[2];
-      let a = -(r0 * b2[0] + r1 * b2[1] + r2 * b2[2]);
-      let bb1 = -(r0 * P4[o + 9] + r1 * P4[o + 10] + r2 * P4[o + 11]);
-      let bb2 = b2[0] * P4[o + 9] + b2[1] * P4[o + 10] + b2[2] * P4[o + 11];
-      let l1 = bb1 - a * bb2;
-      let l2 = -a * bb1 + bb2;
-      let md = 0.01 * (1.0 - a * a);
-      var j = -1;
-      if (l1 > md && l2 > md) {
-        j = 0;
-      } else if (-l1 > md && -l2 > md) {
-        j = 1;
-      }
-      if (j < 0) {
-        continue;
-      }
-      let po = o + 12 * j;
-      var front = 1;
-      for (var pt = 1; pt < 5; pt++) {
-        if (jpo_cheirality_at(&P4, po, b1[3 * pt], b1[3 * pt + 1], b1[3 * pt + 2], b2[3 * pt], b2[3 * pt + 1],
-                              b2[3 * pt + 2]) == 0) {
-          front = 0;
-          break;
-        }
-      }
-      if (front == 0) {
-        continue;
-      }
-      let bnd = select(bound, best, best < bound);
-      let sc = jpo_score_rel_at(&P4, po, &E, 9 * s, off, n, inv_sq_thr, bnd, start, pre_k, pre_min);
-      if (sc < best) {
-        best = sc;
-        *best_sol = 4 * s + 2 * k + j;
-      }
+  for (var s = 0; s < n_kept; s++) {
+    var xyz = kept[s];
+    jpo_5pt_polish(&A, &xyz);
+    let E = jpo_5pt_essential(&N, xyz);
+    if (!E.ok) {
+      continue;
+    }
+    let F = jpo_essential_frames(E);
+    let m = jpo_front_motion(F, &b1, &b2);
+    if (m < 0) {
+      continue;
+    }
+    let P = jpo_motion(F, m);
+    let sc = jpo_score_rel(P, E, off, n, inv_sq_thr, min(best, bound), start, pre_k, pre_min);
+    if (sc < best) {
+      best = sc;
+      *best_sol = 4 * kept_root[s] + m;
+      *model = array<f32, 12>(P.r0.x, P.r0.y, P.r0.z, P.r1.x, P.r1.y, P.r1.z, P.r2.x, P.r2.y, P.r2.z, P.t.x, P.t.y,
+                              P.t.z);
     }
   }
   return best;
@@ -1225,7 +1291,8 @@ fn jpo_abs_sample(off: u32, n: u32, seed: u32, problem: u32, iter: u32, xs: ptr<
 }
 
 fn jpo_abs_hypothesis(off: u32, n: u32, seed: u32, problem: u32, iter: u32, inv_sq_thr: f32, bound: f32,
-                      pre_k: u32, pre_min: u32, best_sol: ptr<function, i32>) -> f32 {
+                      pre_k: u32, pre_min: u32, best_sol: ptr<function, i32>,
+                      model: ptr<function, array<f32, 12>>) -> f32 {
   let start = jpo_hash(jpo_sample_base(seed, problem, iter & ~31u) ^ 0x5bd1e995u) % n;
   var xs: array<f32, 9>;
   var Xs: array<f32, 9>;
@@ -1240,6 +1307,9 @@ fn jpo_abs_hypothesis(off: u32, n: u32, seed: u32, problem: u32, iter: u32, inv_
     if (sc < best) {
       best = sc;
       *best_sol = s;
+      for (var i = 0; i < 12; i++) {
+        (*model)[i] = P[12 * s + i];
+      }
     }
   }
   return best;
@@ -1253,11 +1323,12 @@ fn round_rel(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) w
              @builtin(local_invocation_index) lid: u32) {
   var s = -1;
   var sc = JPO_BIG;
+  var model: array<f32, 12>;
   if (wg_id.y < prm.n_items) {
     let it = items[wg_id.y];
     if (gid.x < it.count) {
       sc = jpo_rel_hypothesis(it.first * JPO_REL_STRIDE - prm.pts_base, it.n, prm.seed, it.problem, it.iter0 + gid.x,
-                              it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s);
+                              it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s, &model);
     }
   }
   wg_score[lid] = select(JPO_BIG, sc, s >= 0);
@@ -1289,6 +1360,9 @@ fn round_rel(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) w
     blocks[o].sol = wg_sol[0];
     blocks[o].pad = 0u;
   }
+  if (s >= 0 && gid.x == wg_h[0]) {
+    blocks[wg_id.y * prm.blocks_per_item + wg_id.x].model = model;
+  }
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -1296,11 +1370,12 @@ fn round_abs(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) w
              @builtin(local_invocation_index) lid: u32) {
   var s = -1;
   var sc = JPO_BIG;
+  var model: array<f32, 12>;
   if (wg_id.y < prm.n_items) {
     let it = items[wg_id.y];
     if (gid.x < it.count) {
       sc = jpo_abs_hypothesis(it.first * JPO_ABS_STRIDE - prm.pts_base, it.n, prm.seed, it.problem, it.iter0 + gid.x,
-                              it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s);
+                              it.inv_sq_thr, it.bound, it.pre_k, it.pre_min, &s, &model);
     }
   }
   wg_score[lid] = select(JPO_BIG, sc, s >= 0);
@@ -1331,5 +1406,8 @@ fn round_abs(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) w
     blocks[o].h = wg_h[0];
     blocks[o].sol = wg_sol[0];
     blocks[o].pad = 0u;
+  }
+  if (s >= 0 && gid.x == wg_h[0]) {
+    blocks[wg_id.y * prm.blocks_per_item + wg_id.x].model = model;
   }
 }

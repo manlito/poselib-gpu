@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "backend/cpu/point_loops.h"
 #include "jpo/jpo.h"
 
 namespace jpo {
@@ -41,9 +42,8 @@ void poses_from_essential(const double E[9], RelPose out[4]);
 bool check_cheirality(const RelPose& pose, const double b1[3], const double b2[3], double min_depth = 0.01);
 
 // pts: n * 4 (x1 y1 x2 y2, normalized). MSAC score in units of sq_thr (each point adds min(r2/sq_thr, 1)),
-// Sampson error, a point that fails cheirality counts as an outlier. inliers may be null.
-double score_relpose(const RelPose& pose, const double* pts, size_t n, double sq_thr, size_t* n_inliers,
-                     uint8_t* inliers);
+// Sampson error, a point that fails cheirality counts as an outlier. `out`: point_loops.h.
+double score_relpose(const RelPose& pose, const double* pts, size_t n, double sq_thr, ScoreOutput* out);
 // Truncated least squares on the Sampson error over all points, Levenberg-Marquardt, in place.
 void refine_relpose(RelPose* pose, const double* pts, size_t n, double sq_thr, int max_iterations);
 // Median over the inliers of the angle between the two rays, in degrees.
@@ -52,13 +52,12 @@ double median_triangulation_angle(const RelPose& pose, const double* pts, size_t
 // ---- absolute pose -----------------------------------------------------------------------------------
 
 // pts: n * 5 (x y normalized, X Y Z). Reprojection error on the normalized image plane.
-double score_abspose(const AbsPose& pose, const double* pts, size_t n, double sq_thr, size_t* n_inliers,
-                     uint8_t* inliers);
+double score_abspose(const AbsPose& pose, const double* pts, size_t n, double sq_thr, ScoreOutput* out);
 void refine_abspose(AbsPose* pose, const double* pts, size_t n, double sq_thr, int max_iterations);
 // The same in pixels through the camera model: xy (2 n), xyz (3 n). The score is in units of sq_thr_px.
-double score_abspose_px(const AbsPose& pose, const jpo_camera& cam, const double* xy, const double* xyz, size_t n,
-                        double sq_thr_px, size_t* n_inliers, uint8_t* inliers);
-void refine_abspose_px(AbsPose* pose, const jpo_camera& cam, const double* xy, const double* xyz, size_t n,
+double score_abspose_px(const AbsPose& pose, const ImageModel& cam, const double* xy, const double* xyz, size_t n,
+                        double sq_thr_px, ScoreOutput* out);
+void refine_abspose_px(AbsPose* pose, const ImageModel& cam, const double* xy, const double* xyz, size_t n,
                        double sq_thr_px, int max_iterations);
 
 }  // namespace jpo

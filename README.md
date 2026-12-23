@@ -67,7 +67,8 @@ then. On the M5 Pro a round of 8 to 32 candidates with a quarter to three quarte
 times faster than without the option, with every good candidate still solved, and `auto` sends the
 failing candidates of rounds of 16 or more to Metal when that is faster. On the NVIDIA laptop (6 cores,
 RTX 2070 Max-Q) the option gains 7 to 14 times on the CPU, and `auto` moves the failing candidates of
-every round to CUDA, 1.35 to 4.2 times faster than staying on the CPU (RESULTS.md). In the browser,
+every round to CUDA, 1.35 to 4.2 times faster than staying on the CPU (RESULTS.md). These candidate-round
+figures date from before the CPU backend solved four hypotheses at a time. In the browser,
 where the CPU backend has one thread, `auto` moves rounds of two candidates or more to WebGPU after one CPU
 hypothesis each, within 8 % of WebGPU alone. The option also
 applies to `jpo_relative_pose`, but with five-point samples the cap is near 10,000 anyway, so leave it at 0
@@ -77,7 +78,7 @@ for pairs. CLI: `--min-inlier-ratio r` for `jpo run` and `jpo bench`; JavaScript
 
 | Backend | Where | Notes |
 |---|---|---|
-| `cpu` | everywhere | All threads, double. The reference; on par with PoseLib on the same machine. |
+| `cpu` | everywhere | All threads and SIMD (AVX2 chosen at run time, NEON, WebAssembly). Solves and refines in double, ranks hypotheses in float32. The reference. |
 | `metal` | Apple | The RANSAC round (2048 hypotheses per problem, solved and scored) as compute kernels. |
 | `cuda` | NVIDIA | The same kernels from the same source. |
 | `webgpu` | Dawn natively, browsers through Emscripten | A WGSL port of the kernels. |
@@ -186,6 +187,7 @@ python3 tools/bench.py --backends cpu,metal,auto     # the timing grid with Pose
 |---|---|
 | `core_test` | Camera models, both solvers on exact data, both estimators on every camera model, hard cases. |
 | `parity_test` | Each solver against PoseLib's on the same samples. |
+| `cpu_lanes_test` | The SIMD CPU code (four hypotheses at once, float scores) against the scalar kernels, for each build this machine can run. |
 | `precision_test` | The float32 build of the kernels against the double build. |
 | `backend_test <gpu>` | A GPU backend against the float CPU build: the same best hypothesis per round, the same problems solved. |
 | `incremental_test` | An incremental reconstruction of three generated scenes with just-ba. |

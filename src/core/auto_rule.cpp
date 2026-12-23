@@ -17,7 +17,9 @@ void auto_rule(int32_t gpu_backend, int cpu_threads, Route* route) {
   route->one_round_gpu_min_total = 0;
   switch (gpu_backend) {
     case JPO_BACKEND_METAL:
-      // M5 Pro, 18 threads: a GPU round costs about what the CPU needs for 50,000 hypotheses. A CPU phase
+      // M5 Pro, 18 threads. The total was set when a GPU round cost what the CPU needs for 50,000 hypotheses;
+      // both sides have since become faster and it still picks well (RESULTS.md, "Four hypotheses at a
+      // time"). A CPU phase
       // of 128 with 512 remaining (since the phase stopped cutting rounds it need not, core/estimator.cpp)
       // moves resection batches at 30 % inliers, which stop near 1000 iterations, and hard batches earlier.
       // A lower total helped small resection batches but slowed small pair batches; it stays.
@@ -32,6 +34,7 @@ void auto_rule(int32_t gpu_backend, int cpu_threads, Route* route) {
       route->one_round_gpu_min_total = 5000;
       break;
     case JPO_BACKEND_CUDA:
+      // (Measured before the CPU backend solved four hypotheses at a time; not repeated since.)
       // RTX 2070 Max-Q against a 6-core i7-9750H: the GPU already wins on one hard problem, so the
       // candidates move as soon as they need a few thousand hypotheses between them. 512 remaining, not
       // 1024: batches of resections at 30 % inliers stop near 1000 iterations and run 1.5 to 3 times

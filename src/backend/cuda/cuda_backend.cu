@@ -21,7 +21,6 @@
 #include <vector>
 
 #include "backend/backend.h"
-#include "backend/cpu/kernels_cpu.h"
 
 namespace jpo {
 
@@ -40,7 +39,7 @@ typedef uint32_t jpo_u32;
 #define JPO_ACOS(x) acosf(x)
 #define JPO_COS(x) cosf(x)
 #define JPO_TOL 1.0e-6f
-#define JPO_STURM_DEPTH 36
+#define JPO_CELL_DEPTH 16
 #include "kernels/kernels.inc"
 
 struct Item {
@@ -53,13 +52,15 @@ struct BlockBest {
   uint32_t h;
   int32_t sol;
   uint32_t pad;
+  float model[12];  // of the winning thread
 };
 
 constexpr uint32_t kRelBlock = 64;
 constexpr uint32_t kAbsBlock = 256;
 
 template <uint32_t kBlock>
-__device__ static inline void reduce_block(uint32_t lid, uint32_t tid_x, float sc, int s, BlockBest* out_slot) {
+__device__ static inline void reduce_block(uint32_t lid, uint32_t tid_x, float sc, int s, const float* model,
+                                           BlockBest* out_slot) {
   __shared__ float sh_score[kBlock];
   __shared__ uint32_t sh_h[kBlock];
   __shared__ int sh_sol[kBlock];
@@ -91,6 +92,9 @@ __device__ static inline void reduce_block(uint32_t lid, uint32_t tid_x, float s
     out_slot->sol = sh_sol[0];
     out_slot->pad = 0;
   }
+  if (s >= 0 && tid_x == sh_h[0]) {
+    for (int i = 0; i < 12; ++i) out_slot->model[i] = model[i];
+  }
 }
 
 // Separate entry points so PnP does not inherit the 5-point solver's register count and local stack.
@@ -101,11 +105,12 @@ __global__ void round_rel_kernel(const float* __restrict__ pts, const Item* __re
   const Item it = items[y];
   int s = -1;
   float sc = JPO_BIG;
+  float model[12];
   if (x < it.count) {
     sc = jpo_rel_hypothesis(pts, it.first * JPO_REL_STRIDE, it.n, seed, it.problem, it.iter0 + x, it.inv_sq_thr,
-                            it.bound, it.pre_k, it.pre_min, &s);
+                            it.bound, it.pre_k, it.pre_min, &s, model);
   }
-  reduce_block<kRelBlock>(threadIdx.x, x, sc, s, &out[y * blocks_per_item + blockIdx.x]);
+  reduce_block<kRelBlock>(threadIdx.x, x, sc, s, model, &out[y * blocks_per_item + blockIdx.x]);
 }
 
 __global__ void __launch_bounds__(kAbsBlock)
@@ -116,11 +121,12 @@ __global__ void __launch_bounds__(kAbsBlock)
   const Item it = items[y];
   int s = -1;
   float sc = JPO_BIG;
+  float model[12];
   if (x < it.count) {
     sc = jpo_abs_hypothesis(pts, it.first * JPO_ABS_STRIDE, it.n, seed, it.problem, it.iter0 + x, it.inv_sq_thr,
-                            it.bound, it.pre_k, it.pre_min, &s);
+                            it.bound, it.pre_k, it.pre_min, &s, model);
   }
-  reduce_block<kAbsBlock>(threadIdx.x, x, sc, s, &out[y * blocks_per_item + blockIdx.x]);
+  reduce_block<kAbsBlock>(threadIdx.x, x, sc, s, model, &out[y * blocks_per_item + blockIdx.x]);
 }
 
 // The text of a CUDA error. cudaGetErrorString can return null: CUDA 13.4's static runtime does for
@@ -263,7 +269,6 @@ class CudaBackend final : public Backend {
           "read-back");
     check(cudaStreamSynchronize(stream_), "sync");
 
-    const float* pts = host_.ptr;
     const BlockBest* blks = hblocks_.ptr;
     for (size_t i = 0; i < n_items; ++i) {
       const RoundItem& it = items[i];
@@ -271,6 +276,7 @@ class CudaBackend final : public Backend {
       float best = 3.0e38f;
       uint32_t best_h = 0;
       int32_t best_sol = -1;
+      const float* best_model = nullptr;
       for (uint32_t b = 0; b < blocks_per_item; ++b) {
         const int32_t s = row[b].sol;
         const float sc = row[b].score;
@@ -278,20 +284,16 @@ class CudaBackend final : public Backend {
           best = sc;
           best_h = row[b].h;
           best_sol = s;
+          best_model = row[b].model;
         }
       }
       out[i].score = kNoScore;
       out[i].iter = it.iter0 + best_h;
       out[i].sol = -1;
       if (best_sol < 0) continue;
-      float m[12];
-      const int ok = rel ? kf::jpo_rel_model(pts, it.first * 4u, it.n, seed_, it.problem, it.iter0 + best_h, best_sol, m)
-                         : kf::jpo_abs_model(pts, it.first * 5u, it.n, seed_, it.problem, it.iter0 + best_h, best_sol, m);
-      if (ok) {
-        out[i].score = static_cast<double>(best);
-        out[i].sol = best_sol;
-        for (int j = 0; j < 12; ++j) out[i].model[j] = static_cast<double>(m[j]);
-      }
+      out[i].score = static_cast<double>(best);
+      out[i].sol = best_sol;
+      for (int j = 0; j < 12; ++j) out[i].model[j] = static_cast<double>(best_model[j]);
     }
   }
 
