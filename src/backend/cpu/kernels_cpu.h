@@ -21,12 +21,12 @@ typedef uint32_t jpo_u32;
 #define JPO_PTS const double*
 #define JPO_C(x) x
 #define JPO_TOL 1.0e-10
-#define JPO_STURM_DEPTH 60
+#define JPO_CELL_DEPTH 40
 #include "kernels/kernels.inc"
 #undef JPO_PTS
 #undef JPO_C
 #undef JPO_TOL
-#undef JPO_STURM_DEPTH
+#undef JPO_CELL_DEPTH
 #undef JPO_MAX_E
 #undef JPO_MAX_P
 #undef JPO_REL_STRIDE
@@ -42,12 +42,12 @@ typedef uint32_t jpo_u32;
 #define JPO_PTS const float*
 #define JPO_C(x) x##f
 #define JPO_TOL 1.0e-6f
-#define JPO_STURM_DEPTH 36
+#define JPO_CELL_DEPTH 16
 #include "kernels/kernels.inc"
 #undef JPO_PTS
 #undef JPO_C
 #undef JPO_TOL
-#undef JPO_STURM_DEPTH
+#undef JPO_CELL_DEPTH
 #undef JPO_MAX_E
 #undef JPO_MAX_P
 #undef JPO_REL_STRIDE

@@ -16,7 +16,7 @@ typedef uint jpo_u32;
 #define JPO_ACOS(x) acos(x)
 #define JPO_COS(x) cos(x)
 #define JPO_TOL 1.0e-6f
-#define JPO_STURM_DEPTH 36
+#define JPO_CELL_DEPTH 16
 
 static inline float jpo_cbrt(float x) {
   float r = pow(fabs(x), 1.0f / 3.0f);

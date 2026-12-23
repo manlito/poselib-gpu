@@ -40,7 +40,7 @@ typedef uint32_t jpo_u32;
 #define JPO_ACOS(x) acosf(x)
 #define JPO_COS(x) cosf(x)
 #define JPO_TOL 1.0e-6f
-#define JPO_STURM_DEPTH 36
+#define JPO_CELL_DEPTH 16
 #include "kernels/kernels.inc"
 
 struct Item {
