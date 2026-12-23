@@ -7,6 +7,9 @@
 //   relpose_5pt (Nister's five-point method), p3p (Ding et al., authors Yaqing Ding and Mark Shachkov),
 //   the Sturm bracketing of misc/sturm.h and the cubic of misc/univariate.cc.
 // See LICENSE.PoseLib for the full notice.
+//
+// Arrays declared in a loop and expected to start at zero say so (`= array<...>()`): the declaration alone
+// should reset them on every pass, but on Vulkan (Dawn's SPIR-V) they keep the values of the last one.
 
 const JPO_TOL: f32 = 1.0e-6;
 const JPO_CELL_DEPTH: i32 = 16;
@@ -396,7 +399,7 @@ fn jpo_5pt_setup(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f32,
     }
   }
   for (var v = 0; v < 4; v++) {
-    var q: array<f32, 9>;
+    var q = array<f32, 9>();
     q[5 + v] = 1.0;
     for (var k = 4; k >= 0; k--) {
       var d = 0.0;
@@ -437,7 +440,7 @@ fn jpo_5pt_setup(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f32,
       let l1 = select(20 + 10 * i, 10, i == 0);
       let l2 = select(30 + 10 * i, 20, i == 0);
       for (var j = 0; j < 3; j++) {
-        var t: array<f32, 20>;
+        var t = array<f32, 20>();
         jpo_add_cubic(&L, l0, N, j, &t);
         jpo_add_cubic(&L, l1, N, 3 + j, &t);
         jpo_add_cubic(&L, l2, N, 6 + j, &t);
@@ -530,7 +533,7 @@ fn jpo_5pt_setup(b1: ptr<function, array<f32, 15>>, b2: ptr<function, array<f32,
   for (var t = 0; t < 3; t++) {
     let j = select(t + 1, 0, t == 2);
     let k = select(t - 1, 2, t == 0);
-    var mnr: array<f32, 8>;
+    var mnr = array<f32, 8>();
     for (var a = 0; a < 4; a++) {
       for (var b = 0; b < 5; b++) {
         mnr[a + b] += Q[4 * j + a] * R[5 * k + b] - Q[4 * k + a] * R[5 * j + b];
