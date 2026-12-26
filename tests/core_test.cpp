@@ -1,4 +1,5 @@
 // Cameras, solvers, refinement and the two estimators on generated data with known answers.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +38,34 @@ static void test_cameras() {
     }
     CHECK(worst < 1e-6, "camera model %d round trip %.3g px", model, worst);
   }
+}
+
+// A phone's wide lens (calibrated, 3024 x 4032 pixels): its corners lie 60 degrees off the axis at a
+// distorted radius of 1.6, past the turn of the polynomial (73 degrees, 1.28 rad), where Newton's method
+// from that radius fails. Every pixel has its ray; past the turn there is none.
+static void test_wide_fisheye() {
+  jpo_camera cam{};
+  cam.model = JPO_OPENCV_FISHEYE;
+  const double k[8] = {1575.8, 1584.9, 1515, 2028.3, 0.38542, -0.078526, 0.39853, -0.21703};
+  std::copy(k, k + 8, cam.params);
+  double worst = 0.0, x, y, u, v;
+  int missed = 0;
+  for (int px = 0; px <= 3024; px += 56) {
+    for (int py = 0; py <= 4032; py += 56) {
+      if (!jpo::camera_unproject(cam, px, py, &x, &y)) {
+        ++missed;
+        continue;
+      }
+      const double X[3] = {x, y, 1.0};
+      CHECK(std::atan(std::hypot(x, y)) < 1.05, "wide fisheye: a ray outside the image at %d %d", px, py);
+      CHECK(jpo::camera_project(cam, X, &u, &v), "wide fisheye: project failed at %d %d", px, py);
+      worst = std::max(worst, std::hypot(u - px, v - py));
+    }
+  }
+  CHECK(missed == 0, "wide fisheye: %d pixels without a ray", missed);
+  CHECK(worst < 1e-8, "wide fisheye: round trip %.3g px", worst);
+  CHECK(jpo::camera_unproject(cam, k[2] + 2.0602 * k[0], k[3], &x, &y), "wide fisheye: no ray before the turn");
+  CHECK(!jpo::camera_unproject(cam, k[2] + 2.0604 * k[0], k[3], &x, &y), "wide fisheye: a ray past the turn");
 }
 
 // Five exact correspondences of a known motion: one of the solutions is that motion.
@@ -347,6 +376,7 @@ static void test_min_inlier_ratio() {
 
 int main() {
   test_cameras();
+  test_wide_fisheye();
   test_solvers();
   test_estimators();
   test_min_inlier_ratio();

@@ -156,6 +156,50 @@ inline double fisheye_dtheta_d(const double* k, double theta) {
   return 1.0 + t2 * (3.0 * k[0] + t2 * (5.0 * k[1] + t2 * (7.0 * k[2] + t2 * 9.0 * k[3])));
 }
 
+// theta_d(theta) = rd by Newton's method from rd. False if it leaves the range where theta_d grows.
+bool fisheye_theta_newton(const double* k, double rd, double* theta) {
+  double t = rd;
+  for (int i = 0; i < 20; ++i) {
+    const double df = fisheye_dtheta_d(k, t);
+    if (!(df > 1e-12)) return false;
+    const double step = (fisheye_theta_d(k, t) - rd) / df;
+    t -= step;
+    if (std::abs(step) < 1e-14) break;
+  }
+  *theta = t;
+  return t > 0.0 && std::abs(fisheye_theta_d(k, t) - rd) < 1e-12 * std::max(1.0, rd);
+}
+
+// The same by bisection between the axis and the angle where theta_d stops growing, the lens's range.
+// False only for a radius outside it.
+bool fisheye_theta_bisect(const double* k, double rd, double* theta) {
+  constexpr int kSteps = 256;
+  double lo = 0.0, hi = 0.0;
+  for (int i = 1;; ++i) {
+    if (i == kSteps) return false;  // 90 degrees or more off the axis
+    lo = hi;
+    hi = 0.5 * kPi * i / kSteps;
+    if (!(fisheye_dtheta_d(k, hi) > 0.0)) {
+      // theta_d turns back in this step: up to the turn, then no further.
+      double rising = lo;
+      for (int it = 0; it < 60; ++it) {
+        const double mid = 0.5 * (rising + hi);
+        (fisheye_dtheta_d(k, mid) > 0.0 ? rising : hi) = mid;
+      }
+      hi = rising;
+      if (fisheye_theta_d(k, hi) < rd) return false;
+      break;
+    }
+    if (fisheye_theta_d(k, hi) >= rd) break;
+  }
+  for (int it = 0; it < 60; ++it) {
+    const double mid = 0.5 * (lo + hi);
+    (fisheye_theta_d(k, mid) < rd ? lo : hi) = mid;
+  }
+  *theta = 0.5 * (lo + hi);
+  return true;
+}
+
 // Distorted normalized (ud, vd) and analytic 2x2 Jacobian d(ud, vd)/d(u, v) = {j00, j01, j10, j11}.
 inline void distort_with_jac(const jpo_camera& cam, double u, double v, double* ud, double* vd, double J[4]) {
   const double* p = cam.params;
@@ -243,14 +287,13 @@ bool camera_unproject(const jpo_camera& cam, double px, double py, double* x, do
       *y = vd;
       return true;
     }
-    double theta = rd;
-    for (int i = 0; i < 20; ++i) {
-      const double f = fisheye_theta_d(p + 4, theta) - rd;
-      const double df = fisheye_dtheta_d(p + 4, theta);
-      if (!(std::abs(df) > 1e-12)) break;
-      const double step = f / df;
-      theta -= step;
-      if (std::abs(step) < 1e-14) break;
+    // For a wide lens rd lies past the turn of theta_d near the image's corners, although the angle itself
+    // does not, and Newton's method from there fails or ends on another root: those are bisected.
+    double theta = 0.0;
+    if (!fisheye_theta_newton(p + 4, rd, &theta) && !fisheye_theta_bisect(p + 4, rd, &theta)) {
+      *x = kNaN;
+      *y = kNaN;
+      return false;
     }
     if (!(theta > 0.0) || !(theta < 0.5 * kPi - 1e-6)) {  // not on the image plane in front of the camera
       *x = kNaN;
