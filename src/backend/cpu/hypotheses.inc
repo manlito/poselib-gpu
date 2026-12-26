@@ -170,7 +170,8 @@ JPO_INLINE void subtract_rows(const F64* m, F64* row) {
     JPO_EACH(c, 0, K) s[c] = row[C0 + c]; JPO_END;
     JPO_EACH(j, J0, J1)
       const F64 f = row[j];
-      JPO_EACH(c, 0, K) s[c] -= f * m[20 * j + C0 + c]; JPO_END;
+      // K spelled out: MSVC takes no local constant of an enclosing function or lambda as a loop's bound.
+      JPO_EACH(c, 0, N < 6 ? N : 6) s[c] -= f * m[20 * j + C0 + c]; JPO_END;
     JPO_END;
     JPO_EACH(c, 0, K) row[C0 + c] = s[c]; JPO_END;
     subtract_rows<J0, J1, C0 + K, N - K>(m, row);
@@ -198,6 +199,16 @@ static void exchange_rows(F64* C, int k, int need) {
   }
 }
 
+// s[r] -= sum over j < K of C[20 (K + r) + j] C[20 j + K]: column K of C, from the diagonal down, less the
+// columns before it. K is a template argument for MSVC, as in subtract_rows.
+template <int K>
+JPO_INLINE void subtract_columns(const F64* C, F64* s) {
+  JPO_EACH(j, 0, K)
+    const F64 u = C[20 * j + K];
+    JPO_EACH(r, 0, 10 - K) s[r] -= C[20 * (K + r) + j] * u; JPO_END;
+  JPO_END;
+}
+
 // Solve the left 10x10 block of C away and leave rows 4..9 of the right block (the ones the solver uses)
 // in X, 6 x 10. LU by columns and rows in turn. Rows are exchanged only where the pivot is under a
 // thousandth of the largest candidate: lanes do not agree on a pivot, exchanging one lane at a time is what
@@ -210,10 +221,7 @@ static M64 eliminate(F64* C, F64* X) {
     // Column k from the diagonal down.
     F64 s[10 - k];
     JPO_EACH(r, 0, 10 - k) s[r] = C[20 * (k + r) + k]; JPO_END;
-    JPO_EACH(j, 0, k)
-      const F64 u = C[20 * j + k];
-      JPO_EACH(r, 0, 10 - k) s[r] -= C[20 * (k + r) + j] * u; JPO_END;
-    JPO_END;
+    subtract_columns<k>(C, s);
     F64 big = zero;
     JPO_EACH(r, 0, 10 - k)
       const F64 a = vabs(s[r]);
